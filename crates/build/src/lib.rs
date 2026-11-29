@@ -119,6 +119,13 @@ fn watch_tree(dir: &Path) -> Result<(), BoxError> {
     }
     Ok(())
 }
+
+fn write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if fs::read(path).is_ok_and(|existing| existing.as_slice() == bytes) {
+        return Ok(());
+    }
+    fs::write(path, bytes)
+}
 pub fn generate() -> Result<(), BoxError> {
     let manifest = Path::new("noctalia.toml");
     let out = std::env::var("OUT_DIR")?;
@@ -248,7 +255,7 @@ fn generate_with(
     let out = generated.prefix;
     let out = qualify_types(&out);
     let target = out_dir.join("generated.rs");
-    fs::write(target, out)?;
+    write_if_changed(&target, out.as_bytes())?;
     Ok(warnings)
 }
 
@@ -912,7 +919,7 @@ fn write_native(
         "    }\n",
         "}\n",
     ));
-    fs::write(path, out)?;
+    write_if_changed(path, out.as_bytes())?;
     Ok(())
 }
 
@@ -1503,7 +1510,7 @@ fn compile_entry(
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(target, compiled.source)?;
+    write_if_changed(&target, compiled.source.as_bytes())?;
 
     for item in compiled.native {
         let line = format!(
@@ -1724,7 +1731,9 @@ fn write_translations(context: &mut FileContext<'_>) -> Result<(), BoxError> {
         let target_dir = context.out_dir.join("translations");
         fs::create_dir_all(&target_dir)
             .map_err(|error| format!("create translations dir: {error}"))?;
-        fs::copy(&path, target_dir.join(name))
+        let target = target_dir.join(name);
+        fs::read(&path)
+            .and_then(|bytes| write_if_changed(&target, &bytes))
             .map_err(|error| format!("copy translation {name}: {error}"))?;
         let _ = writeln!(
             context.generated.body,
@@ -1795,7 +1804,9 @@ fn write_assets(context: &mut FileContext<'_>) -> Result<(), BoxError> {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::copy(context.source.join(&relative), &target)
+        let source = context.source.join(&relative);
+        fs::read(&source)
+            .and_then(|bytes| write_if_changed(&target, &bytes))
             .map_err(|error| format!("copy asset {key}: {error}"))?;
         let mode = modes
             .iter()
@@ -1838,7 +1849,9 @@ fn write_luau_sources(
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::copy(context.source.join(relative), &target)
+        let source = context.source.join(&relative);
+        fs::read(&source)
+            .and_then(|bytes| write_if_changed(&target, &bytes))
             .map_err(|error| format!("copy luau {key}: {error}"))?;
     }
 
@@ -1862,7 +1875,7 @@ fn write_luau_sources(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     #[test]
     fn watch_tree_skips_excluded_names() {
@@ -2613,6 +2626,28 @@ fn handler(ctx: &Context) -> Result<Vec<Op>> {
             "{script}"
         );
         assert!(!script.contains("\"other\""), "{script}");
+        Ok(())
+    }
+    #[test]
+    fn write_if_changed_skips_equal_bytes_and_updates_changed_bytes()
+    -> Result<(), BoxError> {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let dir = std::env::temp_dir().join(format!("noctalia-write-{nanos}"));
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("generated.rs");
+        write_if_changed(&path, b"first")?;
+        let older = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        fs::File::open(&path)?.set_modified(older)?;
+        write_if_changed(&path, b"first")?;
+        let modified = fs::metadata(&path)?.modified()?;
+        let same = fs::read(&path)?;
+        write_if_changed(&path, b"second")?;
+        let updated = fs::read(&path)?;
+        fs::remove_dir_all(&dir)?;
+
+        assert_eq!(modified, older);
+        assert_eq!(same, b"first");
+        assert_eq!(updated.as_slice(), b"second");
         Ok(())
     }
 }

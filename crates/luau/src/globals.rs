@@ -836,21 +836,33 @@ fn make_noctalia_table(lua: &Lua) -> LuaResult<Table> {
     set_fn!(lua, &table, "getSetting", |lua, args: Args| {
         let host = host(lua)?;
         let key = string_arg(lua, &args, 0);
+        let snapshot = host.snapshot.setting(&key);
+        if !snapshot.is_null() {
+            return Ok(MultiValue::from_vec(vec![from_json_with_bytes(
+                lua, &snapshot,
+            )?]));
+        }
         runtime(lua, &host).query_or_snapshot(
             "noctalia",
             &["getSetting"],
             vec![JsonValue::String(key.clone())],
-            host.snapshot.setting(&key),
+            snapshot,
         )
     })?;
     set_fn!(lua, &table, "getColor", |lua, args: Args| {
         let host = host(lua)?;
         let role = string_arg(lua, &args, 0);
+        let snapshot = host.snapshot.color(&role);
+        if !snapshot.is_null() {
+            return Ok(MultiValue::from_vec(vec![from_json_with_bytes(
+                lua, &snapshot,
+            )?]));
+        }
         runtime(lua, &host).query_or_snapshot(
             "noctalia",
             &["getColor"],
             vec![JsonValue::String(role.clone())],
-            host.snapshot.color(&role),
+            snapshot,
         )
     })?;
     set_fn!(lua, &table, "nowMs", |lua, _: Args| {
