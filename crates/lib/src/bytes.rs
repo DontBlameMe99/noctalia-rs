@@ -129,6 +129,24 @@ pub fn decode_hex(text: &str) -> Vec<u8> {
     result
 }
 
+fn decode_hex_strict(text: &str) -> Option<Vec<u8>> {
+    let (pairs, remainder) = text.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let mut result = Vec::with_capacity(pairs.len());
+    for pair in pairs {
+        let (Some(high), Some(low)) = (
+            pair.first().copied().and_then(hex_value),
+            pair.get(1).copied().and_then(hex_value),
+        ) else {
+            return None;
+        };
+        result.push(high.saturating_mul(16).saturating_add(low));
+    }
+    Some(result)
+}
+
 /// Returns the bytes of a bridge marker object, if the value is one.
 ///
 /// A marker is an object whose only key is [`BYTES_KEY`] and whose value is an
@@ -141,12 +159,7 @@ pub fn marker_bytes(value: &Json) -> Option<Vec<u8>> {
         return None;
     }
     let text = object.get(BYTES_KEY)?.as_str()?;
-    if text.len() % 2 != 0
-        || !text.bytes().all(|byte| hex_value(byte).is_some())
-    {
-        return None;
-    }
-    Some(decode_hex(text))
+    decode_hex_strict(text)
 }
 
 /// Extracts bytes from either a marker object or a JSON string.
@@ -197,5 +210,19 @@ mod tests {
                 .expect("deserialize marker");
         assert_eq!(text.as_bytes(), b"hello");
         assert_eq!(marked.as_bytes(), &[0, 255]);
+    }
+
+    #[test]
+    fn marker_bytes_rejects_bad_hex_and_decode_hex_stays_lenient() {
+        assert_eq!(marker_bytes(&json!({ "__noctalia_rs_bytes": "0g" })), None);
+        assert_eq!(
+            marker_bytes(&json!({ "__noctalia_rs_bytes": "abc" })),
+            None
+        );
+        assert_eq!(
+            marker_bytes(&json!({ "__noctalia_rs_bytes": "00ff" })),
+            Some(vec![0, 255])
+        );
+        assert_eq!(decode_hex("0gff"), vec![255]);
     }
 }

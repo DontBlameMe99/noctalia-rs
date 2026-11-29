@@ -3,8 +3,8 @@ use noctalia_rs::{Context, Op, Result, ui};
 use serde_json::json;
 
 #[entry(kind = "desktop_widget", id = "desktop")]
-pub fn update(ctx: &Context) -> Result<Vec<Op>> {
-    let _ = serde_json::to_value(&ctx.entry)?;
+#[expect(clippy::unnecessary_wraps, reason = "plugin handler signature")]
+pub fn update(_ctx: &Context) -> Result<Vec<Op>> {
     let tree = ui::column(
         json!({ "gap": 8, "align": "center" }),
         vec![ui::label(json!({

@@ -2,6 +2,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::LazyLock;
 
 use crate::bridge::SOURCE;
 use crate::manifest::{
@@ -9,8 +10,20 @@ use crate::manifest::{
     Plugin, Setting, SettingKind,
 };
 
-fn config(entry: &Entry) -> EntryConfig {
-    entry.config.as_deref().cloned().unwrap_or_default()
+static DEFAULT_CONFIG: LazyLock<EntryConfig> =
+    LazyLock::new(EntryConfig::default);
+
+fn config(entry: &Entry) -> &EntryConfig {
+    entry.config.as_deref().unwrap_or(&DEFAULT_CONFIG)
+}
+
+fn script_name(entry: &Entry) -> &str {
+    let name = config(entry).script.as_deref().unwrap_or(&entry.id);
+    name.strip_prefix("./").unwrap_or(name)
+}
+
+fn script_file(entry: &Entry) -> String {
+    format!("{}.luau", script_name(entry))
 }
 
 pub fn emit(plugin: &Plugin, dir: &Path, helper: &str) -> io::Result<()> {
@@ -79,15 +92,14 @@ pub fn emit(plugin: &Plugin, dir: &Path, helper: &str) -> io::Result<()> {
     }
 
     for entry in &plugin.entries {
-        let config = config(entry);
-        let script = config.script.as_deref().unwrap_or(&entry.id);
-        let name = format!("{script}.luau");
-        let target = dir.join(name);
+        let script = script_file(entry);
+        let relative = safe_path(&script)?;
+        let target = dir.join(relative);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
         let source = entry.luau_source.as_deref().map_or_else(
-            || entry_script(entry, &plugin.settings, script),
+            || entry_script(entry, &plugin.settings, script_name(entry)),
             |compiled| compiled.replace("{{HELPER}}", helper),
         );
         fs::write(target, source)?;
@@ -189,8 +201,7 @@ const fn entry_table(kind: &EntryKind) -> &'static str {
 
 fn write_entry(out: &mut String, entry: &Entry) {
     let config = config(entry);
-    let name = config.script.as_deref().unwrap_or(&entry.id);
-    let script = format!("{name}.luau");
+    let script = script_file(entry);
     let table = entry_table(&entry.kind);
     let _ = write!(
         out,
@@ -1232,5 +1243,85 @@ mod tests {
             "local BIN = noctalia.pluginDir() .. \"/hello-helper\""
         );
         assert!(!bridged);
+    }
+
+    #[test]
+    fn test_emit_rejects_escaping_entry_script() {
+        let outer =
+            env::temp_dir().join(format!("noctalia-script-{}", process::id()));
+        let output = outer.join("out");
+        fs::create_dir_all(&output).expect("output dir");
+        let entry = Entry::configured(
+            (
+                "widget".to_owned(),
+                EntryKind::Widget,
+                Vec::new(),
+                EntryConfig::new().script("../escape"),
+            ),
+            handler,
+        );
+        let plugin =
+            Plugin::new(Meta::new("me/hello", "Hello", "0.1.0")).entry(entry);
+
+        let error = emit(&plugin, &output, "helper").expect_err("escape");
+        let outside = fs::read_dir(&outer).expect("read outer dir");
+        assert_eq!(outside.count(), 1, "wrote outside the output directory");
+        assert!(!outer.join("escape.luau").exists());
+        fs::remove_dir_all(&outer).expect("cleanup");
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn test_emit_writes_nested_script_and_matching_manifest_entry() {
+        let dir =
+            env::temp_dir().join(format!("noctalia-nested-{}", process::id()));
+        let entry = Entry::configured(
+            (
+                "clock".to_owned(),
+                EntryKind::Widget,
+                Vec::new(),
+                EntryConfig::new().script("widgets/clock"),
+            ),
+            handler,
+        );
+        let plugin =
+            Plugin::new(Meta::new("me/hello", "Hello", "0.1.0")).entry(entry);
+
+        emit(&plugin, &dir, "helper").expect("emit");
+        let script =
+            fs::read_to_string(dir.join("widgets/clock.luau")).expect("script");
+        let manifest =
+            fs::read_to_string(dir.join("plugin.toml")).expect("manifest");
+        fs::remove_dir_all(&dir).expect("cleanup");
+
+        assert!(script.contains("require(\"../lib/bridge.luau\")"));
+        assert!(manifest.contains("entry = \"widgets/clock.luau\""));
+    }
+    #[test]
+    fn test_emit_normalizes_leading_dot_slash_script() {
+        let dir =
+            env::temp_dir().join(format!("noctalia-dot-{}", process::id()));
+        let entry = Entry::configured(
+            (
+                "clock".to_owned(),
+                EntryKind::Widget,
+                Vec::new(),
+                EntryConfig::new().script("./clock"),
+            ),
+            handler,
+        );
+        let plugin =
+            Plugin::new(Meta::new("me/hello", "Hello", "0.1.0")).entry(entry);
+
+        emit(&plugin, &dir, "helper").expect("emit");
+        let script =
+            fs::read_to_string(dir.join("clock.luau")).expect("script");
+        let manifest =
+            fs::read_to_string(dir.join("plugin.toml")).expect("manifest");
+        fs::remove_dir_all(&dir).expect("cleanup");
+
+        assert!(script.contains("require(\"./lib/bridge.luau\")"));
+        assert!(manifest.contains("entry = \"clock.luau\""));
     }
 }

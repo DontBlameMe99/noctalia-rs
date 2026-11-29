@@ -78,7 +78,7 @@ impl Metadata {
             warmup: plan.warmup,
             build_samples: plan.build_samples,
             build_warmup: plan.build_warmup,
-            percentile_method: "nearest rank",
+            percentile_method: "median (mean of two middle values for even n), nearest rank p95/p99",
             timer: "std::time::Instant",
         }
     }

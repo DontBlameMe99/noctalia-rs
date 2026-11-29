@@ -11,6 +11,7 @@ use std::cell::RefCell;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use crate::clock::ClockBudget;
 
@@ -20,6 +21,13 @@ struct Stopped;
 enum Signal {
     Yield(Box<dyn Any + Send>),
     Done,
+}
+
+enum SignalPoll {
+    Yield,
+    Done,
+    Disconnected,
+    Timeout,
 }
 
 struct Current {
@@ -114,6 +122,18 @@ impl<T: Send + 'static> Coroutine<T> {
         }
     }
 
+    /// Waits up to `timeout` for the next signal from the body.
+    fn wait_poll(&self, timeout: Duration) -> SignalPoll {
+        match self.signals.recv_timeout(timeout) {
+            Ok(Signal::Yield(_)) => SignalPoll::Yield,
+            Ok(Signal::Done) => SignalPoll::Done,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                SignalPoll::Disconnected
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => SignalPoll::Timeout,
+        }
+    }
+
     /// Resumes a suspended coroutine.
     pub fn resume(&self) {
         if let Some(resume) = self.resume.as_ref() {
@@ -146,6 +166,10 @@ fn outcome<T>(result: Result<T, Box<dyn Any + Send>>) -> Option<T> {
 
 /// Drives a coroutine until it finishes or its clock budget expires.
 #[must_use]
+#[expect(
+    clippy::excessive_nesting,
+    reason = "coroutine driver handles poll and signal states"
+)]
 pub fn run_budgeted<T: Send + 'static>(
     coroutine: Coroutine<T>,
     seconds: f64,
@@ -157,7 +181,22 @@ pub fn run_budgeted<T: Send + 'static>(
             Poll::Suspended(_) => return None,
             Poll::Ready => return coroutine.join(),
             Poll::Running if budget.expired() => return None,
-            Poll::Running => thread::yield_now(),
+            Poll::Running => {
+                if budget.expired() {
+                    return None;
+                }
+                let timeout = Duration::try_from_secs_f64(budget.remaining())
+                    .unwrap_or(Duration::MAX);
+                match coroutine.wait_poll(timeout) {
+                    SignalPoll::Yield if !budget.expired() => {
+                        coroutine.resume();
+                    }
+                    SignalPoll::Yield | SignalPoll::Timeout => return None,
+                    SignalPoll::Done | SignalPoll::Disconnected => {
+                        return coroutine.join();
+                    }
+                }
+            }
         }
     }
 }
@@ -259,5 +298,23 @@ mod tests {
             1
         });
         assert_eq!(run_budgeted(coroutine, 0.0), None);
+    }
+
+    #[test]
+    fn a_body_that_sleeps_before_yielding_completes_within_budget() {
+        let coroutine = Coroutine::spawn(|| {
+            thread::sleep(Duration::from_millis(20));
+            yield_now();
+            1_u32
+        });
+        assert_eq!(run_budgeted(coroutine, 1.0), Some(1));
+    }
+    #[test]
+    fn infinite_budget_still_resumes() {
+        let coroutine = Coroutine::spawn(|| {
+            yield_now();
+            1_u32
+        });
+        assert_eq!(run_budgeted(coroutine, f64::INFINITY), Some(1));
     }
 }

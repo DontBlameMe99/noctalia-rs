@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -312,28 +311,14 @@ impl Host {
     }
 
     pub fn response_path(&self, id: &str) -> PathBuf {
-        self.snapshot
-            .data_dir()
-            .join(".noctalia-rs")
-            .join("query")
-            .join(format!("{id}.json"))
+        noctalia_rs::query::query_path(&self.snapshot.data_dir(), id)
     }
 
     pub fn read_response(&self, path: &std::path::Path) -> Option<Value> {
-        use std::thread;
-        use std::time::{Duration, Instant};
-
-        let deadline = Instant::now() + Duration::from_millis(100);
-        loop {
-            if let Ok(text) = fs::read_to_string(path) {
-                let _ = fs::remove_file(path);
-                return serde_json::from_str(&text).ok();
-            }
-            if Instant::now() >= deadline {
-                return None;
-            }
-            thread::sleep(Duration::from_millis(1));
-        }
+        noctalia_rs::query::read_response(
+            path,
+            std::time::Duration::from_millis(100),
+        )
     }
 }
 

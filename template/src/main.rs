@@ -23,7 +23,6 @@ include!(concat!(env!("OUT_DIR"), "/generated.rs"));
 //
 // Use `#[luau]` on a function that must never cross the boundary. The build
 // then fails with `file:line:column` instead of splitting it out.
-
 #[expect(clippy::unnecessary_wraps, reason = "handlers return Result")]
 fn service(ctx: &Context) -> Result<Vec<Op>> {
     if ctx.event == "init" || ctx.event == "update" {

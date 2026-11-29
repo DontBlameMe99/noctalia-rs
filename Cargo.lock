@@ -435,7 +435,6 @@ dependencies = [
  "noctalia-rs",
  "noctalia-rs-build",
  "noctalia-rs-luau",
- "serde_json",
 ]
 
 [[package]]

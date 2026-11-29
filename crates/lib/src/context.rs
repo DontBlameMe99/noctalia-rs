@@ -1,7 +1,7 @@
 use chrono::Local;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde_json::{Number, Value, from_str, from_value, json};
+use serde_json::{Number, Value, from_value, json};
 use std::borrow::Cow;
 use std::env;
 use std::fs;
@@ -14,8 +14,7 @@ use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::PoisonError;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::Result;
 use crate::bytes::{ByteBuf, decode_json_bytes};
@@ -25,6 +24,7 @@ use crate::handles::{
     HttpHandle, HttpStreamHandle, RunHandle, StateWatchHandle,
 };
 use crate::ops::Op;
+use crate::query::{query_path, read_response};
 use crate::rng;
 use crate::ui::callback;
 
@@ -57,7 +57,7 @@ pub struct Context {
     pub host: Value,
     pub data_dir: PathBuf,
     pub now_ms: i64,
-    translations: Value,
+    translations: Arc<Value>,
     op_sink: Mutex<Option<OpSink>>,
     pending_ops: Mutex<Vec<Op>>,
     query_timeout: Duration,
@@ -66,7 +66,7 @@ pub struct Context {
 impl Context {
     #[inline]
     #[must_use]
-    pub fn new(parts: Parts, translations: Value) -> Self {
+    pub fn new(parts: Parts, translations: impl Into<Arc<Value>>) -> Self {
         let now_ms = parts
             .host
             .get("now_ms")
@@ -82,7 +82,7 @@ impl Context {
             host: parts.host,
             data_dir: parts.data_dir,
             now_ms,
-            translations,
+            translations: translations.into(),
             op_sink: Mutex::new(None),
             pending_ops: Mutex::new(Vec::new()),
             query_timeout: QUERY_TIMEOUT,
@@ -157,21 +157,15 @@ impl Context {
     }
 
     fn emit_op(&self, op: &Op) {
-        let sink = lock(&self.op_sink);
-        if let Some(writer) = sink.as_ref() {
+        let guard = lock(&self.op_sink);
+        let sink = guard.as_ref().map(Arc::clone);
+        drop(guard);
+        if let Some(writer) = sink {
             writer(op);
             return;
         }
-        drop(sink);
         let mut pending = lock(&self.pending_ops);
         pending.push(op.clone());
-    }
-
-    fn response_path(&self, id: &str) -> PathBuf {
-        self.data_dir
-            .join(".noctalia-rs")
-            .join("query")
-            .join(format!("{id}.json"))
     }
 
     /// Sends a host query and waits for the bridge's response envelope.
@@ -179,7 +173,6 @@ impl Context {
     #[must_use]
     #[expect(
         clippy::too_many_arguments,
-        clippy::excessive_nesting,
         reason = "one call carries the full host query envelope"
     )]
     pub fn query_response(
@@ -192,7 +185,7 @@ impl Context {
             .fetch_add(1, Ordering::Relaxed)
             .saturating_add(1);
         let id = format!("noctalia_rs_{}_{sequence}", process::id());
-        let response = self.response_path(&id);
+        let response = query_path(&self.data_dir, &id);
         if response
             .parent()
             .is_some_and(|parent| fs::create_dir_all(parent).is_err())
@@ -206,19 +199,7 @@ impl Context {
             args,
             response.to_string_lossy().to_string(),
         ));
-        let now = Instant::now();
-        let deadline = now.checked_add(self.query_timeout).unwrap_or(now);
-        loop {
-            if let Ok(text) = fs::read_to_string(&response) {
-                let _ = fs::remove_file(&response);
-                let value: Value = from_str(&text).ok()?;
-                return Some(value);
-            }
-            if Instant::now() >= deadline {
-                return None;
-            }
-            thread::sleep(Duration::from_millis(1));
-        }
+        read_response(&response, self.query_timeout)
     }
 
     /// Returns a host query's value, if any.
@@ -233,9 +214,9 @@ impl Context {
         path: &[&str],
         args: Vec<Value>,
     ) -> Option<Value> {
-        let response = self.query_response(root, path, args)?;
-        let value = response.get("value")?;
-        (!value.is_null()).then(|| value.clone())
+        let mut response = self.query_response(root, path, args)?;
+        let value = response.as_object_mut()?.remove("value")?;
+        (!value.is_null()).then_some(value)
     }
 
     /// Returns a host query's `(value, error)` pair.
@@ -250,16 +231,17 @@ impl Context {
         path: &[&str],
         args: Vec<Value>,
     ) -> (Option<Value>, Option<String>) {
-        let Some(response) = self.query_response(root, path, args) else {
+        let Some(mut response) = self.query_response(root, path, args) else {
             return (None, None);
         };
-        let value = response.get("value").filter(|value| !value.is_null());
-        let error = response
-            .get("error")
-            .filter(|error| !error.is_null())
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        (value.cloned(), error)
+        let Some(object) = response.as_object_mut() else {
+            return (None, None);
+        };
+        let value = object.remove("value").filter(|value| !value.is_null());
+        let error = object
+            .remove("error")
+            .and_then(|error| error.as_str().map(str::to_owned));
+        (value, error)
     }
 
     /// Returns a host query's boolean result.
@@ -274,8 +256,13 @@ impl Context {
         path: &[&str],
         args: Vec<Value>,
     ) -> bool {
-        self.query_value(root, path, args)
-            .and_then(|value| value.as_bool())
+        self.query_response(root, path, args)
+            .and_then(|mut response| {
+                response
+                    .as_object_mut()?
+                    .remove("value")
+                    .and_then(|value| value.as_bool())
+            })
             .unwrap_or(false)
     }
 
@@ -792,8 +779,8 @@ impl Context {
 
     #[inline]
     #[must_use]
-    pub const fn translations(&self) -> &Value {
-        &self.translations
+    pub fn translations(&self) -> &Value {
+        self.translations.as_ref()
     }
     pub fn tr(&self, key: &str, params: &[(&str, String)]) -> String {
         let mut result = lookup(&self.translations, key)
