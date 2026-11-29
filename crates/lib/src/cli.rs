@@ -232,7 +232,7 @@ impl<W: Write> Serve<'_, W> {
             failed = next;
             results.push(entry);
         }
-        self.emit_json(&json!({
+        self.emit(&json!({
             "control": "native_batch_result",
             "id": id,
             "results": results,
@@ -1675,7 +1675,6 @@ mod tests {
             data: &spool.data,
             spool: &spool.spool,
             boot: "boot-native-batch",
-            stale: BTreeSet::new(),
             stop_after: 2,
         }
         .run();
@@ -1720,11 +1719,10 @@ mod tests {
             data_dir: &spool.data,
             spool_dir: &spool.spool,
             boot: "boot-native-ttl",
-            stale: BTreeSet::new(),
             native_cache: BTreeMap::new(),
             native_cache_order: VecDeque::new(),
             host_fixed: Value::Object(Map::new()),
-            translations: &translations,
+            translations: Arc::new(translations),
             out: &mut out,
         };
         let args = json!({ "key": 1 });

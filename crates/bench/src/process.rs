@@ -121,7 +121,10 @@ impl Spool {
         object.insert("boot".to_owned(), json!(self.boot));
         object.insert("entry".to_owned(), json!("service"));
         object.insert("id".to_owned(), json!(id));
-        fs::write(self.spool_dir.join(file), serde_json::to_string(&request)?)?;
+        fs::write(
+            self.request_dir.join(file),
+            serde_json::to_string(&request)?,
+        )?;
         Ok(id)
     }
 

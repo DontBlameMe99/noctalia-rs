@@ -289,7 +289,8 @@ fn dispatch_named(
     };
     let key = cache_key(ctx, name, source, strict);
     let cache = runtime_cache();
-    if let Some(runtime) = locked(cache).get(&key).cloned() {
+    let cached = locked(cache).get(&key).cloned();
+    if let Some(runtime) = cached {
         return locked(&runtime).dispatch(ctx);
     }
 
@@ -303,7 +304,8 @@ fn dispatch_named(
     };
     let _build = locked(&build_lock);
 
-    if let Some(runtime) = locked(cache).get(&key).cloned() {
+    let cached_after_lock = locked(cache).get(&key).cloned();
+    if let Some(runtime) = cached_after_lock {
         return locked(&runtime).dispatch(ctx);
     }
 
