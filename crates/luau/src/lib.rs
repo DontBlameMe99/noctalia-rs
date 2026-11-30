@@ -21,6 +21,7 @@ use crate::value::{from_json, from_json_with_bytes};
 pub use value::ARRAY_MARKER;
 
 type SharedRuntime = Arc<Mutex<Runtime>>;
+type BuildLocks = HashMap<String, Arc<Mutex<()>>>;
 
 struct Runtime {
     host: Arc<Host>,
@@ -181,6 +182,11 @@ fn runtime_cache() -> &'static Mutex<HashMap<String, SharedRuntime>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn build_locks() -> &'static Mutex<BuildLocks> {
+    static LOCKS: OnceLock<Mutex<BuildLocks>> = OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "the strict flag keeps strict runtimes out of the auto cache"
@@ -283,20 +289,30 @@ fn dispatch_named(
     };
     let key = cache_key(ctx, name, source, strict);
     let cache = runtime_cache();
-    let runtime = {
-        let mut cache = locked(cache);
-        if let Some(runtime) = cache.get(&key) {
-            Arc::clone(runtime)
-        } else {
-            let (runtime, ops) =
-                Runtime::start(ctx, sources, (name, source), strict)?;
-            let runtime = Arc::new(Mutex::new(runtime));
-            cache.insert(key, Arc::clone(&runtime));
-            return Ok(ops);
-        }
-    };
+    let cached = locked(cache).get(&key).cloned();
+    if let Some(runtime) = cached {
+        return locked(&runtime).dispatch(ctx);
+    }
 
-    locked(&runtime).dispatch(ctx)
+    let build_lock = {
+        let mut build_locks = locked(build_locks());
+        Arc::clone(
+            build_locks
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    };
+    let _build = locked(&build_lock);
+
+    let cached_after_lock = locked(cache).get(&key).cloned();
+    if let Some(runtime) = cached_after_lock {
+        return locked(&runtime).dispatch(ctx);
+    }
+
+    let (runtime, ops) = Runtime::start(ctx, sources, (name, source), strict)?;
+    let runtime = Arc::new(Mutex::new(runtime));
+    locked(cache).insert(key, runtime);
+    Ok(ops)
 }
 
 fn register_sources(lua: &Lua, sources: &[(&str, &str)]) -> mlua::Result<()> {

@@ -104,6 +104,7 @@ end
 
 local function isBinary(value)
   if type(value) ~= "string" then return false end
+  if not string.find(value, "[\128-\255]") then return false end
   local ok, length = pcall(utf8.len, value)
   return not ok or length == nil
 end

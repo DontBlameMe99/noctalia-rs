@@ -18,6 +18,7 @@ pub fn query_path(data_dir: &Path, id: &str) -> PathBuf {
 pub fn read_response(path: &Path, timeout: Duration) -> Option<Value> {
     let now = Instant::now();
     let deadline = now.checked_add(timeout).unwrap_or(now);
+    let mut polls = 0usize;
     loop {
         let parsed = fs::read_to_string(path)
             .ok()
@@ -30,7 +31,12 @@ pub fn read_response(path: &Path, timeout: Duration) -> Option<Value> {
             let _ = fs::remove_file(path);
             return None;
         }
-        thread::sleep(Duration::from_millis(1));
+        if polls < 8 {
+            thread::yield_now();
+        } else {
+            thread::sleep(Duration::from_micros(50));
+        }
+        polls = polls.saturating_add(1);
     }
 }
 

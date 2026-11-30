@@ -238,10 +238,48 @@ assert(state.get("timers")[3] == 3)
 assert(state.get("missing") == nil)
 assert(noctalia.getColor("primary") == "#fff")
 assert(noctalia.getSetting("shell.font") == "sans")
+assert(noctalia.getSetting("missing") == nil)
+assert(noctalia.getColor("missing") == nil)
 assert(noctalia.tr("greet.label", { name = "Ada" }) == "Hello Ada")
 "##;
     let ops = dispatch(&ctx, &[("entry", source)]).expect("dispatch");
     assert!(ops.is_empty());
+}
+
+#[test]
+fn setting_and_color_snapshot_hits_skip_the_query() {
+    let dir = QueryDir::new();
+    let mut fixture = empty_fixture("update");
+    fixture.host = json!({
+        "colors": {
+            "primary": "#abc",
+            "on_primary": { "__noctalia_rs_bytes": "0102" }
+        },
+        "setting": {
+            "shell.font": "mono",
+            "shell.binary": { "__noctalia_rs_bytes": "ff00" }
+        }
+    });
+    let ctx = context_in(fixture, dir.path());
+    let source = r##"
+assert(noctalia.getSetting("shell.font") == "mono")
+assert(noctalia.getColor("primary") == "#abc")
+local setting_bytes = noctalia.getSetting("shell.binary")
+assert(string.byte(setting_bytes, 1) == 255)
+assert(string.byte(setting_bytes, 2) == 0)
+local color_bytes = noctalia.getColor("on_primary")
+assert(string.byte(color_bytes, 1) == 1)
+assert(string.byte(color_bytes, 2) == 2)
+"##;
+    let ops = dispatch(&ctx, &[("entry", source)]).expect("dispatch");
+    let values = ops
+        .iter()
+        .map(|op| serde_json::to_value(op).expect("serialize op"))
+        .collect::<Vec<_>>();
+    assert!(
+        !values.iter().any(|value| value["op"] == "query"),
+        "snapshot hits emitted a query: {values:?}"
+    );
 }
 
 #[test]

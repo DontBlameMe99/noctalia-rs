@@ -1,6 +1,7 @@
 use std::error::Error;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 
 use noctalia_rs_compiler as compiler;
@@ -118,6 +119,49 @@ fn watch_tree(dir: &Path) -> Result<(), BoxError> {
         }
     }
     Ok(())
+}
+
+fn write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if fs::read(path).is_ok_and(|existing| existing.as_slice() == bytes) {
+        return Ok(());
+    }
+    fs::write(path, bytes)
+}
+
+fn copy_if_changed(source: &Path, target: &Path) -> std::io::Result<()> {
+    let source_meta = fs::metadata(source)?;
+    let same = match fs::metadata(target) {
+        Ok(target_meta) if target_meta.len() == source_meta.len() => {
+            let mut source_file = fs::File::open(source)?;
+            let mut target_file = fs::File::open(target)?;
+            let mut source_chunk = [0u8; 8192];
+            let mut target_chunk = [0u8; 8192];
+            loop {
+                let source_read = source_file.read(&mut source_chunk)?;
+                let target_read = target_file.read(&mut target_chunk)?;
+                if source_read != target_read
+                    || !source_chunk
+                        .iter()
+                        .zip(target_chunk.iter())
+                        .take(source_read)
+                        .all(|(left, right)| left == right)
+                {
+                    break false;
+                }
+                if source_read == 0 {
+                    break true;
+                }
+            }
+        }
+        _ => false,
+    };
+    if !same {
+        if fs::symlink_metadata(target).is_ok() {
+            fs::remove_file(target)?;
+        }
+        let _ = fs::copy(source, target)?;
+    }
+    fs::set_permissions(target, source_meta.permissions())
 }
 pub fn generate() -> Result<(), BoxError> {
     let manifest = Path::new("noctalia.toml");
@@ -248,7 +292,7 @@ fn generate_with(
     let out = generated.prefix;
     let out = qualify_types(&out);
     let target = out_dir.join("generated.rs");
-    fs::write(target, out)?;
+    write_if_changed(&target, out.as_bytes())?;
     Ok(warnings)
 }
 
@@ -912,7 +956,7 @@ fn write_native(
         "    }\n",
         "}\n",
     ));
-    fs::write(path, out)?;
+    write_if_changed(path, out.as_bytes())?;
     Ok(())
 }
 
@@ -1503,7 +1547,7 @@ fn compile_entry(
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(target, compiled.source)?;
+    write_if_changed(&target, compiled.source.as_bytes())?;
 
     for item in compiled.native {
         let line = format!(
@@ -1724,7 +1768,8 @@ fn write_translations(context: &mut FileContext<'_>) -> Result<(), BoxError> {
         let target_dir = context.out_dir.join("translations");
         fs::create_dir_all(&target_dir)
             .map_err(|error| format!("create translations dir: {error}"))?;
-        fs::copy(&path, target_dir.join(name))
+        let target = target_dir.join(name);
+        copy_if_changed(&path, &target)
             .map_err(|error| format!("copy translation {name}: {error}"))?;
         let _ = writeln!(
             context.generated.body,
@@ -1795,7 +1840,8 @@ fn write_assets(context: &mut FileContext<'_>) -> Result<(), BoxError> {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::copy(context.source.join(&relative), &target)
+        let source = context.source.join(&relative);
+        copy_if_changed(&source, &target)
             .map_err(|error| format!("copy asset {key}: {error}"))?;
         let mode = modes
             .iter()
@@ -1838,7 +1884,8 @@ fn write_luau_sources(
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::copy(context.source.join(relative), &target)
+        let source = context.source.join(&relative);
+        copy_if_changed(&source, &target)
             .map_err(|error| format!("copy luau {key}: {error}"))?;
     }
 
@@ -1862,7 +1909,7 @@ fn write_luau_sources(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     #[test]
     fn watch_tree_skips_excluded_names() {
@@ -2613,6 +2660,62 @@ fn handler(ctx: &Context) -> Result<Vec<Op>> {
             "{script}"
         );
         assert!(!script.contains("\"other\""), "{script}");
+        Ok(())
+    }
+    #[test]
+    fn write_if_changed_skips_equal_bytes_and_updates_changed_bytes()
+    -> Result<(), BoxError> {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let dir = std::env::temp_dir().join(format!("noctalia-write-{nanos}"));
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("generated.rs");
+        write_if_changed(&path, b"first")?;
+        let older = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        fs::File::open(&path)?.set_modified(older)?;
+        write_if_changed(&path, b"first")?;
+        let modified = fs::metadata(&path)?.modified()?;
+        let same = fs::read(&path)?;
+        write_if_changed(&path, b"second")?;
+        let updated = fs::read(&path)?;
+        fs::remove_dir_all(&dir)?;
+
+        assert_eq!(modified, older);
+        assert_eq!(same, b"first");
+        assert_eq!(updated.as_slice(), b"second");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_if_changed_preserves_source_permissions() -> Result<(), BoxError> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let dir = std::env::temp_dir().join(format!("noctalia-copy-{nanos}"));
+        fs::create_dir_all(&dir)?;
+        let source = dir.join("source.txt");
+        let target = dir.join("target.txt");
+        fs::write(&source, b"asset")?;
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o600))?;
+        copy_if_changed(&source, &target)?;
+        let first = fs::metadata(&target)?.permissions().mode() & 0o777;
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o400))?;
+        copy_if_changed(&source, &target)?;
+        let second = fs::metadata(&target)?.permissions().mode() & 0o777;
+        let bytes = fs::read(&target)?;
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o600))?;
+        fs::write(&source, b"changed")?;
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o400))?;
+        copy_if_changed(&source, &target)?;
+        let third = fs::metadata(&target)?.permissions().mode() & 0o777;
+        let changed = fs::read(&target)?;
+        fs::remove_dir_all(&dir)?;
+
+        assert_eq!(first, 0o600);
+        assert_eq!(second, 0o400);
+        assert_eq!(third, 0o400);
+        assert_eq!(bytes.as_slice(), b"asset");
+        assert_eq!(changed.as_slice(), b"changed");
         Ok(())
     }
 }
