@@ -12,13 +12,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use notify::event::EventKind;
 use notify::{RecursiveMode, Watcher};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::Result;
 use crate::context::{Context, Parts};
 use crate::manifest::Plugin;
-use crate::ops::Op;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(1);
 // Catch a request if the watcher misses an event.
@@ -27,7 +26,7 @@ const IDLE_WAIT: Duration = Duration::from_secs(1);
 const NATIVE_CACHE_LIMIT: usize = 128;
 // A request is written in place, so a read can catch a partial payload.
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_millis(2);
-// An unparseable request older than this has no writer left to finish it.
+// An unparsable request older than this has no writer left to finish it.
 const REQUEST_ABANDONED_AFTER: Duration = Duration::from_secs(2);
 #[derive(Debug, Deserialize)]
 struct Request {
@@ -70,11 +69,10 @@ struct Serve<'a, W: Write> {
     data_dir: &'a Path,
     spool_dir: &'a Path,
     boot: &'a str,
-    stale: BTreeSet<PathBuf>,
     native_cache: BTreeMap<String, (Instant, Value)>,
     native_cache_order: VecDeque<String>,
     host_fixed: Value,
-    translations: &'a Value,
+    translations: Arc<Value>,
     out: &'a mut W,
 }
 
@@ -86,7 +84,7 @@ impl<W: Write> Serve<'_, W> {
     }
 
     fn emit_ready(&mut self) -> Result<()> {
-        self.emit_json(&json!({
+        self.emit(&json!({
             "control": "ready",
             "boot": self.boot,
             "spool": self.spool_dir.to_string_lossy()
@@ -113,11 +111,6 @@ impl<W: Write> Serve<'_, W> {
     /// Handles one request file. Returns false when the payload is incomplete.
     fn process_one(&mut self, path: &Path) -> Result<bool> {
         let name = request_name(path);
-        if self.stale.contains(path) {
-            self.emit_error(&name, "stale boot")?;
-            let _ = fs::remove_file(path);
-            return Ok(true);
-        }
 
         let Some(request) = read_request(path)? else {
             return self.settle_unreadable(path, &name);
@@ -175,7 +168,7 @@ impl<W: Write> Serve<'_, W> {
             host,
             data_dir: self.data_dir.to_path_buf(),
         };
-        let mut context = Context::new(parts, self.translations.clone());
+        let mut context = Context::new(parts, Arc::clone(&self.translations));
         let stdout = io::stdout();
         context.set_op_sink(Arc::new(move |op| {
             let text = serde_json::to_string(op).unwrap_or_default();
@@ -184,7 +177,7 @@ impl<W: Write> Serve<'_, W> {
             let _ = handle.flush();
         }));
         for op in self.plugin.dispatch(&context)? {
-            self.emit_op(&op)?;
+            self.emit(&op)?;
         }
         Ok(Processed::Entry)
     }
@@ -248,7 +241,7 @@ impl<W: Write> Serve<'_, W> {
                 host: field("host"),
                 data_dir: self.data_dir.to_path_buf(),
             },
-            self.translations.clone(),
+            Arc::clone(&self.translations),
         ))
     }
 
@@ -276,7 +269,7 @@ impl<W: Write> Serve<'_, W> {
     }
 
     fn emit_native_value(&mut self, id: &str, value: &Value) -> Result<()> {
-        self.emit_json(&json!({
+        self.emit(&json!({
             "control": "native_result",
             "id": id,
             "value": value,
@@ -285,7 +278,7 @@ impl<W: Write> Serve<'_, W> {
     }
 
     fn emit_native_error(&mut self, id: &str, error: &str) -> Result<()> {
-        self.emit_json(&json!({
+        self.emit(&json!({
             "control": "native_result",
             "id": id,
             "value": Value::Null,
@@ -293,24 +286,18 @@ impl<W: Write> Serve<'_, W> {
         }))
     }
 
-    fn emit_json(&mut self, value: &Value) -> Result<()> {
+    fn emit<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
         writeln!(self.out, "{}", serde_json::to_string(value)?)?;
         self.out.flush()?;
         Ok(())
     }
 
-    fn emit_op(&mut self, op: &Op) -> Result<()> {
-        writeln!(self.out, "{}", serde_json::to_string(op)?)?;
-        self.out.flush()?;
-        Ok(())
-    }
-
     fn emit_done(&mut self, request: &str) -> Result<()> {
-        self.emit_json(&json!({ "control": "done", "request": request }))
+        self.emit(&json!({ "control": "done", "request": request }))
     }
 
     fn emit_error(&mut self, request: &str, message: &str) -> Result<()> {
-        self.emit_json(
+        self.emit(
             &json!({ "control": "error", "request": request, "message": message }),
         )
     }
@@ -436,18 +423,16 @@ fn serve(plugin: &Plugin, data_dir: &Path, spool_dir: &Path) -> Result<()> {
     let run_dir = spool_dir.join(&boot);
     fs::create_dir_all(&run_dir)?;
     prune_query_dir(data_dir);
-    let stale = request_files(&run_dir)?;
-    let translations = plugin.translations_value();
+    let translations = Arc::new(plugin.translations_value());
     let mut server = Serve {
         plugin,
         data_dir,
         spool_dir: &run_dir,
         boot: &boot,
-        stale,
         native_cache: BTreeMap::new(),
         native_cache_order: VecDeque::new(),
         host_fixed: Value::Object(Map::new()),
-        translations: &translations,
+        translations,
         out: &mut out,
     };
     server.run()
@@ -696,7 +681,7 @@ mod tests {
         let text = request("boot-1", "render").to_string();
         fs::write(&path, &text[..text.len().div_euclid(2)]).expect("partial");
         let plugin = plugin();
-        let translations = Value::Null;
+        let translations = Arc::new(Value::Null);
         let mut out: Vec<u8> = Vec::new();
         let processed = {
             let mut server = Serve {
@@ -704,11 +689,10 @@ mod tests {
                 data_dir: &spool.data,
                 spool_dir: &spool.spool,
                 boot: "boot-1",
-                stale: BTreeSet::new(),
                 native_cache: BTreeMap::new(),
                 native_cache_order: VecDeque::new(),
                 host_fixed: Value::Object(Map::new()),
-                translations: &translations,
+                translations: Arc::clone(&translations),
                 out: &mut out,
             };
             server.process_batch().expect("batch")
@@ -860,12 +844,11 @@ mod tests {
         data: &'a Path,
         spool: &'a Path,
         boot: &'a str,
-        stale: BTreeSet<PathBuf>,
         stop_after: usize,
     }
 
     fn run_capture(
-        config: Capture<'_>,
+        config: &Capture<'_>,
         writer: &mut CaptureWriter,
     ) -> Result<()> {
         let mut server = Serve {
@@ -873,11 +856,10 @@ mod tests {
             data_dir: config.data,
             spool_dir: config.spool,
             boot: config.boot,
-            stale: config.stale,
             native_cache: BTreeMap::new(),
             native_cache_order: VecDeque::new(),
             host_fixed: Value::Object(Map::new()),
-            translations: &Value::Null,
+            translations: Arc::new(Value::Null),
             out: writer,
         };
         server.run()
@@ -886,7 +868,7 @@ mod tests {
     impl Capture<'_> {
         fn run(self) -> CaptureWriter {
             let mut writer = CaptureWriter::new(self.stop_after);
-            let result = run_capture(self, &mut writer);
+            let result = run_capture(&self, &mut writer);
             assert!(result.is_err(), "capture writer must stop serve");
             writer
         }
@@ -963,7 +945,6 @@ mod tests {
             data: &spool.data,
             spool: &spool.spool,
             boot: "boot-1",
-            stale: BTreeSet::new(),
             stop_after: 6,
         }
         .run();
@@ -1029,7 +1010,6 @@ mod tests {
             data: &spool.data,
             spool: &spool.spool,
             boot,
-            stale: BTreeSet::new(),
             stop_after: 4,
         }
         .run();
@@ -1064,7 +1044,6 @@ mod tests {
             data: &spool.data,
             spool: &spool.spool,
             boot: &boot,
-            stale: BTreeSet::new(),
             stop_after: 2,
         }
         .run();
@@ -1095,7 +1074,6 @@ mod tests {
             data: &spool.data,
             spool: &spool.spool,
             boot: "boot-2",
-            stale: BTreeSet::new(),
             stop_after: 3,
         }
         .run();
@@ -1129,7 +1107,6 @@ mod tests {
             data: &spool.data,
             spool: &spool.spool,
             boot: "boot-3",
-            stale: BTreeSet::new(),
             stop_after: 2,
         }
         .run();
@@ -1151,7 +1128,6 @@ mod tests {
             data: &spool.data,
             spool: &spool.spool,
             boot: "boot-4",
-            stale: BTreeSet::new(),
             stop_after: 2,
         }
         .run();
@@ -1211,7 +1187,6 @@ mod tests {
             data: &spool.data,
             spool: &spool.spool,
             boot: "boot-native-cache",
-            stale: BTreeSet::new(),
             stop_after: 4,
         }
         .run();
@@ -1281,7 +1256,6 @@ mod tests {
             data: &spool.data,
             spool: &spool.spool,
             boot: "boot-native-canonical",
-            stale: BTreeSet::new(),
             stop_after: 3,
         }
         .run();
@@ -1325,7 +1299,6 @@ mod tests {
             data: &spool.data,
             spool: &spool.spool,
             boot: "boot-native-error",
-            stale: BTreeSet::new(),
             stop_after: 2,
         }
         .run();
@@ -1377,7 +1350,6 @@ mod tests {
             data: &spool.data,
             spool: &spool.spool,
             boot: "boot-native-unknown",
-            stale: BTreeSet::new(),
             stop_after: 3,
         }
         .run();
@@ -1437,7 +1409,6 @@ mod tests {
             data: &spool.data,
             spool: &spool.spool,
             boot: "boot-native-stale",
-            stale: BTreeSet::new(),
             stop_after: 3,
         }
         .run();
@@ -1456,17 +1427,16 @@ mod tests {
     fn test_native_cache_evicts_oldest_inserted_entry() {
         let mut out: Vec<u8> = Vec::new();
         let plugin = plugin();
-        let translations = Value::Null;
+        let translations = Arc::new(Value::Null);
         let mut server = Serve {
             plugin: &plugin,
             data_dir: Path::new("/tmp"),
             spool_dir: Path::new("/tmp"),
             boot: "boot",
-            stale: BTreeSet::new(),
             native_cache: BTreeMap::new(),
             native_cache_order: VecDeque::new(),
             host_fixed: Value::Object(Map::new()),
-            translations: &translations,
+            translations: Arc::clone(&translations),
             out: &mut out,
         };
 
@@ -1536,7 +1506,6 @@ mod tests {
             data: &spool.data,
             spool: &spool.spool,
             boot: "boot-native-context",
-            stale: BTreeSet::new(),
             stop_after: 4,
         }
         .run();

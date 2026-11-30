@@ -119,7 +119,6 @@
             };
 
             rustfmt = mkHook "rustfmt" "nix build .#checks.${system}.fmt --no-link --print-build-logs";
-            cargo-check = mkHook "cargo check" "nix build .#checks.${system}.clippy --no-link --print-build-logs";
             clippy = mkHook "clippy" "nix build .#checks.${system}.clippy --no-link --print-build-logs";
             tarpaulin = mkHook "tarpaulin" "nix build .#checks.${system}.tarpaulin --no-link --print-build-logs";
 

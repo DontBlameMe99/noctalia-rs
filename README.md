@@ -20,7 +20,6 @@ Add the dependencies to `Cargo.toml`:
 ```toml
 [dependencies]
 noctalia-rs = "0.4"
-serde_json = "1.0"
 
 [build-dependencies]
 noctalia-rs-build = "0.4"

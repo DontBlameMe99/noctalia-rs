@@ -146,36 +146,21 @@ const SOURCES_SERVICE_UPDATE: &[(&str, &str)] =
 
 #[derive(Debug)]
 struct Options {
-    samples: usize,
-    warmup: usize,
-    build_samples: usize,
-    build_warmup: usize,
+    plan: SamplePlan,
     helper: Option<PathBuf>,
     report: Option<PathBuf>,
 }
 impl Options {
-    fn plan(&self) -> SamplePlan {
-        SamplePlan {
-            samples: self.samples,
-            warmup: self.warmup,
-            build_samples: self.build_samples,
-            build_warmup: self.build_warmup,
-        }
-    }
-
     fn phase(&self, surface: &'static str, build: bool) -> Phase {
-        if build {
-            Phase {
-                surface,
-                samples: self.build_samples,
-                warmup: self.build_warmup,
-            }
+        let (samples, warmup) = if build {
+            (self.plan.build_samples, self.plan.build_warmup)
         } else {
-            Phase {
-                surface,
-                samples: self.samples,
-                warmup: self.warmup,
-            }
+            (self.plan.samples, self.plan.warmup)
+        };
+        Phase {
+            surface,
+            samples,
+            warmup,
         }
     }
 }
@@ -247,7 +232,7 @@ fn run() -> Result<()> {
     }
 
     let scratch = Scratch::new(&workspace)?;
-    let metadata = Metadata::collect(&workspace, &helper, options.plan());
+    let metadata = Metadata::collect(&workspace, &helper, options.plan);
     let mut results = Vec::new();
 
     results.push(measure(
@@ -971,10 +956,12 @@ impl Fixture {
 
 fn parse_options() -> Result<Options> {
     let mut options = Options {
-        samples: 200,
-        warmup: 20,
-        build_samples: 5,
-        build_warmup: 1,
+        plan: SamplePlan {
+            samples: 200,
+            warmup: 20,
+            build_samples: 5,
+            build_warmup: 1,
+        },
         helper: None,
         report: None,
     };
@@ -985,13 +972,16 @@ fn parse_options() -> Result<Options> {
                 println!("{}", usage());
                 std::process::exit(0);
             }
-            "--samples" => options.samples = number(&mut args, "--samples")?,
-            "--warmup" => options.warmup = number(&mut args, "--warmup")?,
+            "--samples" => {
+                options.plan.samples = number(&mut args, "--samples")?
+            }
+            "--warmup" => options.plan.warmup = number(&mut args, "--warmup")?,
             "--build-samples" => {
-                options.build_samples = number(&mut args, "--build-samples")?
+                options.plan.build_samples =
+                    number(&mut args, "--build-samples")?
             }
             "--build-warmup" => {
-                options.build_warmup = number(&mut args, "--build-warmup")?
+                options.plan.build_warmup = number(&mut args, "--build-warmup")?
             }
             "--helper" => {
                 options.helper =
@@ -1008,7 +998,7 @@ fn parse_options() -> Result<Options> {
             }
         }
     }
-    if options.samples == 0 || options.build_samples == 0 {
+    if options.plan.samples == 0 || options.plan.build_samples == 0 {
         return Err("sample counts must be positive".into());
     }
     Ok(options)
@@ -1081,10 +1071,7 @@ fn print_report(report: &Report) {
         "samples: {} (warmup {}), build samples: {} (warmup {})",
         meta.samples, meta.warmup, meta.build_samples, meta.build_warmup
     );
-    println!(
-        "method: median (mean of two middle values for even n), {} p95/p99, {}",
-        meta.percentile_method, meta.timer
-    );
+    println!("method: {}, {}", meta.percentile_method, meta.timer);
     println!();
     println!(
         "{:<28} {:>7} {:>6} {:>12} {:>12} {:>12} {:>10} {:>10}",

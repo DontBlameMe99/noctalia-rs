@@ -5,7 +5,8 @@ use serde_json::{Value, json};
 use super::duration;
 use super::timer;
 use super::{
-    pause_by_id, publish, resume_by_id, stop_by_id, timers_from_state,
+    add_timer, pause_by_id, publish, resume_by_id, stop_by_id,
+    timers_from_state,
 };
 
 type ActionRows<'a> = (&'a str, &'a [timer::Timer], i64);
@@ -42,7 +43,7 @@ fn activate(ctx: &Context) -> Result<Vec<Op>> {
             "stop" => {
                 let _ = stop_by_id(&mut store, rest);
             }
-            "start" => start(&mut store, ctx.now_ms, rest),
+            "start" => start(ctx, &mut store, rest),
             _ => {}
         }
     }
@@ -52,37 +53,20 @@ fn activate(ctx: &Context) -> Result<Vec<Op>> {
     Ok(vec![publish(&store)])
 }
 
-fn start(store: &mut timer::Store, now: i64, rest: &str) {
+fn start(ctx: &Context, store: &mut timer::Store, rest: &str) {
     let Some((seconds_text, message)) = rest.split_once(':') else {
         return;
     };
     let Ok(seconds) = seconds_text.parse::<u64>() else {
         return;
     };
-    if seconds == 0 {
-        return;
-    }
 
-    store.seq = store.seq.saturating_add(1);
-    let offset = i64::try_from(seconds)
-        .unwrap_or(i64::MAX)
-        .saturating_mul(1_000);
     let text = if message.is_empty() {
         None
     } else {
         Some(message.to_owned())
     };
-
-    store.timers.push(timer::Timer {
-        id: format!("{now}-{}", store.seq),
-        seconds,
-        label: duration::human(seconds),
-        message: text,
-        paused: false,
-        ends_at: Some(now.saturating_add(offset)),
-        remaining_ms: None,
-    });
-    timer::sort(store);
+    let _ = add_timer(ctx, (store, seconds, text));
 }
 
 fn query_rows(ctx: &Context, text: &str) -> Vec<Value> {

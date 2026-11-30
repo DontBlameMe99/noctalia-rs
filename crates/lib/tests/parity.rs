@@ -517,17 +517,26 @@ fn setting_keys(
         .collect()
 }
 
+#[expect(
+    clippy::excessive_nesting,
+    reason = "fixture tree walk with two entry kinds"
+)]
 fn collect_manifests(dir: &Path, paths: &mut Vec<PathBuf>) -> io::Result<()> {
     for dir_entry in fs::read_dir(dir)? {
         let entry = dir_entry?;
         let path = entry.path();
         let file_type = entry.file_type()?;
+        let name = path.file_name().and_then(|name| name.to_str());
         if file_type.is_dir() {
-            collect_manifests(&path, paths)?;
-        } else if file_type.is_file()
-            && path.file_name().and_then(|name| name.to_str())
-                == Some("plugin.toml")
-        {
+            let skip = name.is_some_and(|part| {
+                part.starts_with('.')
+                    || part == "target"
+                    || part == "node_modules"
+            });
+            if !skip {
+                collect_manifests(&path, paths)?;
+            }
+        } else if file_type.is_file() && name == Some("plugin.toml") {
             paths.push(path);
         }
     }

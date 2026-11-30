@@ -92,23 +92,28 @@ fn identifier(value: &str) -> String {
     out
 }
 
+fn is_excluded_name(name: &str) -> bool {
+    matches!(name, "target" | ".git" | ".tmp")
+}
+
 fn watch_tree(dir: &Path) -> Result<(), BoxError> {
     if !dir.is_dir() {
         return Ok(());
     }
     for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
+        let entry = entry?;
+        let path = entry.path();
         let name = path
             .file_name()
             .and_then(|value| value.to_str())
             .unwrap_or_default();
-        if path.is_dir() {
+        let excluded = is_excluded_name(name);
+        if entry.file_type()?.is_dir() {
             println!("cargo:rerun-if-changed={}", dir.display());
-            if matches!(name, "target" | ".git" | ".tmp") {
-                continue;
+            if !excluded {
+                watch_tree(&path)?;
             }
-            watch_tree(&path)?;
-        } else {
+        } else if !excluded {
             println!("cargo:rerun-if-changed={}", path.display());
         }
     }
@@ -1858,6 +1863,16 @@ fn write_luau_sources(
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn watch_tree_skips_excluded_names() {
+        for name in ["target", ".git", ".tmp"] {
+            assert!(is_excluded_name(name), "{name} should be skipped");
+        }
+        for name in ["src", "targets", ".github", "tmp", "noctalia.toml"] {
+            assert!(!is_excluded_name(name), "{name} should be watched");
+        }
+    }
 
     #[test]
     fn generate_to_reads_noctalia_toml() -> Result<(), BoxError> {

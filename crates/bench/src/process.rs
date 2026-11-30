@@ -38,21 +38,21 @@ pub struct Spool {
     child: Child,
     lines: Receiver<String>,
     boot: String,
-    spool_dir: PathBuf,
+    request_dir: PathBuf,
     sequence: u64,
 }
 
 impl Spool {
     pub fn start(helper: &Path, scratch: &Path) -> Result<Self> {
         let data_dir = scratch.join("spool/data");
-        let spool_dir = scratch.join("spool/requests");
+        let spool_root = scratch.join("spool/requests");
         fs::create_dir_all(&data_dir)?;
-        fs::create_dir_all(&spool_dir)?;
+        fs::create_dir_all(&spool_root)?;
 
         let mut child = Command::new(helper)
             .arg("serve")
             .arg(&data_dir)
-            .arg(&spool_dir)
+            .arg(&spool_root)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
@@ -73,7 +73,7 @@ impl Spool {
             .and_then(Value::as_str)
             .ok_or("ready line has no boot id")?
             .to_owned();
-        let run_dir = ready
+        let request_dir = ready
             .get("spool")
             .and_then(Value::as_str)
             .ok_or("ready line has no spool dir")?;
@@ -82,7 +82,7 @@ impl Spool {
             child,
             lines,
             boot,
-            spool_dir: PathBuf::from(run_dir),
+            request_dir: PathBuf::from(request_dir),
             sequence: 0,
         })
     }
@@ -100,17 +100,14 @@ impl Spool {
             "host": crate::sample_host(),
         });
         fs::write(
-            self.spool_dir.join(&name),
+            self.request_dir.join(&name),
             serde_json::to_string(&request)?,
         )?;
-
-        let start = Instant::now();
         wait_line(&self.lines, |value| {
             value.get("control").and_then(Value::as_str) == Some("done")
                 && value.get("request").and_then(Value::as_str)
                     == Some(name.as_str())
         })?;
-        std::hint::black_box(start.elapsed());
         Ok(())
     }
 }

@@ -11,6 +11,7 @@ pub mod events;
 pub mod handles;
 pub mod manifest;
 pub mod ops;
+pub mod query;
 pub mod rng;
 pub mod ui;
 pub use bytes::ByteBuf;

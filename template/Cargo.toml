@@ -9,7 +9,6 @@ publish = false
 [dependencies]
 noctalia-rs.workspace        = true
 noctalia-rs-luau.workspace   = true
-serde_json.workspace = true
 
 [build-dependencies]
 noctalia-rs-build.workspace = true

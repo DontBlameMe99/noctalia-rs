@@ -214,6 +214,26 @@ fn is_sequence(table: &Table, length: usize) -> bool {
 }
 
 pub fn from_json(lua: &Lua, value: &JsonValue) -> LuaResult<LuaValue> {
+    from_json_inner(lua, value, false)
+}
+
+/// Converts a host query value into Lua, decoding bridge byte markers.
+pub fn from_json_with_bytes(
+    lua: &Lua,
+    value: &JsonValue,
+) -> LuaResult<LuaValue> {
+    from_json_inner(lua, value, true)
+}
+
+fn from_json_inner(
+    lua: &Lua,
+    value: &JsonValue,
+    decode_bytes: bool,
+) -> LuaResult<LuaValue> {
+    if decode_bytes && let Some(bytes) = noctalia_rs::bytes::marker_bytes(value)
+    {
+        return Ok(LuaValue::String(lua.create_string(bytes)?));
+    }
     match value {
         JsonValue::Null => Ok(LuaValue::Nil),
         JsonValue::Bool(value) => Ok(LuaValue::Boolean(*value)),
@@ -233,7 +253,8 @@ pub fn from_json(lua: &Lua, value: &JsonValue) -> LuaResult<LuaValue> {
         JsonValue::Array(values) => {
             let table = lua.create_table()?;
             for (index, item) in values.iter().enumerate() {
-                table.raw_set(index + 1, from_json(lua, item)?)?;
+                let item = from_json_inner(lua, item, decode_bytes)?;
+                table.raw_set(index + 1, item)?;
             }
             mark_array(lua, &table)?;
             Ok(LuaValue::Table(table))
@@ -241,38 +262,11 @@ pub fn from_json(lua: &Lua, value: &JsonValue) -> LuaResult<LuaValue> {
         JsonValue::Object(values) => {
             let table = lua.create_table()?;
             for (key, item) in values {
-                table.set(key.as_str(), from_json(lua, item)?)?;
+                let item = from_json_inner(lua, item, decode_bytes)?;
+                table.set(key.as_str(), item)?;
             }
             Ok(LuaValue::Table(table))
         }
-    }
-}
-
-/// Converts a host query value into Lua, decoding bridge byte markers.
-pub fn from_json_with_bytes(
-    lua: &Lua,
-    value: &JsonValue,
-) -> LuaResult<LuaValue> {
-    if let Some(bytes) = noctalia_rs::bytes::marker_bytes(value) {
-        return Ok(LuaValue::String(lua.create_string(bytes)?));
-    }
-    match value {
-        JsonValue::Array(values) => {
-            let table = lua.create_table()?;
-            for (index, item) in values.iter().enumerate() {
-                table.raw_set(index + 1, from_json_with_bytes(lua, item)?)?;
-            }
-            mark_array(lua, &table)?;
-            Ok(LuaValue::Table(table))
-        }
-        JsonValue::Object(values) => {
-            let table = lua.create_table()?;
-            for (key, item) in values {
-                table.set(key.as_str(), from_json_with_bytes(lua, item)?)?;
-            }
-            Ok(LuaValue::Table(table))
-        }
-        _ => from_json(lua, value),
     }
 }
 
