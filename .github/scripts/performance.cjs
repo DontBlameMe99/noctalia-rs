@@ -466,6 +466,18 @@ function runFloor(args) {
   for (const name of changes) console.log(name)
 }
 
+// A run that never scheduled the shards is not a failure: they only run on the
+// hop that ships to main. Report that instead of a failure.
+function runSkip(args) {
+  if (!args.out || !args.result) fail('--out and --result are required')
+  const body = `${MARKER}
+### Performance audit
+
+Not measured: the performance shards run on the hop that ships to \`main\`, and this run did not schedule them. This layer is measured when its pull request targets \`main\`.`
+  fs.writeFileSync(args.out, `${body}\n`)
+  fs.writeFileSync(args.result, `skip\n`)
+}
+
 function main() {
   const [command, ...rest] = process.argv.slice(2)
   const args = parseArgs(rest)
@@ -473,7 +485,8 @@ function main() {
   if (command === 'shards') return runShards(args)
   if (command === 'report') return runReport(args)
   if (command === 'floor') return runFloor(args)
-  fail('Use plan, shards, report, or floor.')
+  if (command === 'skip') return runSkip(args)
+  fail('Use plan, shards, report, floor, or skip.')
 }
 
 module.exports = {
@@ -490,6 +503,7 @@ module.exports = {
   report: runReport,
   shardPlan,
   shards: runShards,
+  skip: runSkip,
 }
 
 if (require.main === module) {
