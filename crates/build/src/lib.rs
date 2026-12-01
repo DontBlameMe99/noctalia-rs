@@ -7,6 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use noctalia_rs_compiler as compiler;
 use toml::Value;
 
+pub mod config;
 pub mod strict;
 
 type BoxError = Box<dyn Error>;
@@ -194,6 +195,12 @@ fn generate_with(
         .filter(|value| !value.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let mode = compile_mode(root, env_override)?;
+    // Only generated code reads a derived `Config`, so a manifest whose
+    // entries all run a hand-written script never needs the source tree.
+    if declares_handler(root) {
+        config::validate(root, source)
+            .map_err(|error| format!("config: {error}"))?;
+    }
     let mut warnings = Vec::new();
 
     let mut generated = Generated::default();
@@ -294,6 +301,20 @@ fn generate_with(
     let target = out_dir.join("generated.rs");
     write_if_changed(&target, out.as_bytes())?;
     Ok(warnings)
+}
+
+fn declares_handler(root: &toml::Table) -> bool {
+    ENTRY_KINDS.iter().any(|kind| {
+        root.get(*kind)
+            .and_then(Value::as_array)
+            .is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    entry
+                        .as_table()
+                        .is_some_and(|row| row.contains_key("handler"))
+                })
+            })
+    })
 }
 
 fn default_entry_scripts(root: &toml::Table) -> Result<EntryScripts, BoxError> {
@@ -424,7 +445,10 @@ fn optional_string_list(
     }
 }
 
-fn safe_relative_path(value: &str, label: &str) -> Result<PathBuf, BoxError> {
+pub(crate) fn safe_relative_path(
+    value: &str,
+    label: &str,
+) -> Result<PathBuf, BoxError> {
     let normalized = value.replace('\\', "/");
     let path = Path::new(&normalized);
     let safe = !normalized.is_empty()
@@ -1119,7 +1143,7 @@ fn state_key(root: &toml::Table) -> Result<String, BoxError> {
     Ok(format!("{last}.state"))
 }
 
-struct ModuleFile {
+pub(crate) struct ModuleFile {
     module: String,
     file: PathBuf,
     source: String,
@@ -1127,7 +1151,7 @@ struct ModuleFile {
 
 /// Module path from a file path, used when the file is not reachable from
 /// `src/main.rs` (a standalone `luau` file, for example).
-fn module_path(relative: &Path) -> Option<String> {
+pub(crate) fn module_path(relative: &Path) -> Option<String> {
     let relative = relative.strip_prefix("src").ok()?;
     let mut parts = relative
         .components()
@@ -1185,7 +1209,7 @@ fn walk_sources(
 
 /// Reads the crate's module tree from `src/main.rs` or `src/lib.rs`, following
 /// `mod` declarations and `#[path]` attributes.
-fn crate_modules(root: &Path) -> Result<Vec<ModuleFile>, BoxError> {
+pub(crate) fn crate_modules(root: &Path) -> Result<Vec<ModuleFile>, BoxError> {
     let main = root.join("src/main.rs");
     let lib = root.join("src/lib.rs");
     let mut modules = Vec::new();
@@ -1312,7 +1336,7 @@ fn source_relative(file: &Path, root: &Path) -> PathBuf {
     file.strip_prefix(root).unwrap_or(file).to_path_buf()
 }
 
-fn walk_all(root: &Path) -> Result<Vec<ModuleFile>, BoxError> {
+pub(crate) fn walk_all(root: &Path) -> Result<Vec<ModuleFile>, BoxError> {
     let mut files = Vec::new();
     walk_sources(root, &root.join("src"), &mut files)?;
     Ok(files)
@@ -2209,6 +2233,44 @@ mod tests {
         Ok((dir.join("noctalia.toml"), dir))
     }
 
+    const DERIVED_CONFIG_WITHOUT_SETTING: &str = "use noctalia_rs::{Config, Context, Op, Result};\n\n#[derive(Config)]\nstruct Settings {\n    #[config(key = \"missing\", default = \"Hello\")]\n    message: String,\n}\n\nfn handler(ctx: &Context) -> Result<Vec<Op>> {\n    let settings = Settings::from_ctx(ctx);\n    Ok(vec![Op::log(settings.message)])\n}\n";
+
+    #[test]
+    fn generate_without_a_handler_skips_derived_config_validation()
+    -> Result<(), BoxError> {
+        let manifest = "id = \"me/test\"\nname = \"Test\"\n\n[[widget]]\nid = \"widget\"\nentry = \"widget.luau\"\n";
+        let (manifest, dir) = compile_fixture(
+            "script-only-config",
+            manifest,
+            DERIVED_CONFIG_WITHOUT_SETTING,
+        )?;
+        fs::write(dir.join("widget.luau"), "function render() end\n")?;
+        let warnings = generate_with(&manifest, &dir, None)?;
+        let generated = dir.join("generated.rs").exists();
+        fs::remove_dir_all(&dir)?;
+
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(generated);
+        Ok(())
+    }
+
+    #[test]
+    fn generate_with_a_handler_still_validates_derived_config()
+    -> Result<(), BoxError> {
+        let (manifest, dir) = compile_fixture(
+            "handler-config",
+            DISCOVERED_MANIFEST,
+            DERIVED_CONFIG_WITHOUT_SETTING,
+        )?;
+        let result = generate_with(&manifest, &dir, None);
+        fs::remove_dir_all(&dir)?;
+
+        let message = result.expect_err("undeclared config key").to_string();
+        assert!(message.contains("src/main.rs:"), "{message}");
+        assert!(message.contains("is not declared"), "{message}");
+        Ok(())
+    }
+
     #[test]
     fn generate_with_auto_compiles_discovered_handler() -> Result<(), BoxError>
     {
@@ -2285,6 +2347,36 @@ mod tests {
             message.contains("noctalia.toml:1:1: no handler to compile"),
             "{message}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn generate_with_strict_uses_the_config_table_for_derived_fields()
+    -> Result<(), BoxError> {
+        let manifest = "id = \"me/test\"\nname = \"Test\"\n\n[[setting]]\nkey = \"message\"\ntype = \"string\"\nlabel_key = \"settings.message.label\"\ndefault = \"Hello\"\n\n[[widget]]\nid = \"widget\"\nentry = \"widget.luau\"\nhandler = \"handler\"\n";
+        let source = r#"
+use noctalia_rs::{Config, Context, Op, Result};
+
+#[derive(Config)]
+struct Settings {
+    #[config(key = "message", default = "Hello")]
+    message: String,
+}
+
+fn handler(ctx: &Context) -> Result<Vec<Op>> {
+    let settings = Settings::from_ctx(ctx);
+    Ok(vec![Op::log(settings.message)])
+}
+"#;
+        let (manifest, dir) =
+            compile_fixture("strict-derived-config", manifest, source)?;
+        let _warnings = generate_with(&manifest, &dir, Some("strict"))?;
+        let script = fs::read_to_string(dir.join("luau/widget.luau"))?;
+        fs::remove_dir_all(&dir)?;
+
+        assert!(script.contains("local CONFIG = {"), "{script}");
+        assert!(script.contains("CONFIG[\"message\"]"), "{script}");
+        assert!(script.contains("message = \"Hello\""), "{script}");
         Ok(())
     }
 

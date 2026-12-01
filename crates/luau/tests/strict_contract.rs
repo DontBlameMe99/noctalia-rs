@@ -434,6 +434,441 @@ fn handler(ctx: &Context) -> Result<Vec<Op>> {
     assert!(messages.contains(&"written"), "{messages:?}");
     assert!(messages.contains(&"true"), "{messages:?}");
 }
+#[test]
+fn strict_config_refreshes_after_a_config_change() {
+    let handler = r#"
+#[derive(noctalia_rs::Config)]
+struct Settings {
+    #[config(key = "message", default = "fallback")]
+    message: String,
+}
+
+fn handler(ctx: &Context) -> Result<Vec<Op>> {
+    let settings = Settings::from_ctx(ctx);
+    Ok(vec![Op::log(settings.message)])
+}
+"#;
+    let source =
+        format!("use noctalia_rs::{{Context, Op, Result}};\n{handler}\n");
+    let assets = Vec::new();
+    let keys = ["message"];
+    let compiled = compile(
+        &source,
+        &Options {
+            handler: "handler",
+            entry: "strict",
+            state_key: "strict.state",
+            kind: EntryKind::Widget,
+            strings: &keys,
+            settings: &keys,
+            module: "main",
+            modules: &[],
+            native: NativeMode::Deny,
+            strict: Some(StrictOptions {
+                config: "local CONFIG = { [\"message\"] = noctalia.getConfig(\"message\") }\n",
+                translations: TRANSLATIONS,
+                assets: &assets,
+            }),
+        },
+        )
+        .expect("compile refresh")
+        .source;
+
+    let dispatch = |event: &str, message: &str| {
+        let mut ctx = context(event, json!({}));
+        ctx.config = json!({ "message": message });
+        noctalia_rs_luau::dispatch_strict(&ctx, &[("strict", &compiled)])
+            .expect("strict dispatch")
+            .iter()
+            .filter_map(|op| serde_json::to_value(op).ok())
+            .find(|op| op["op"] == "log")
+            .and_then(|op| op["message"].as_str().map(ToOwned::to_owned))
+            .unwrap_or_default()
+    };
+
+    let first = dispatch("render", "one");
+    assert!(first.contains("one"), "{first}");
+    let second = dispatch("config_changed", "two");
+    assert!(second.contains("two"), "{second}");
+}
+
+#[test]
+fn strict_render_only_handler_refreshes_between_dispatches() {
+    let handler = r#"
+#[derive(noctalia_rs::Config)]
+struct Settings {
+    #[config(key = "message", default = "fallback")]
+    message: String,
+}
+
+fn handler(ctx: &Context) -> Result<Vec<Op>> {
+    match ctx.widget_event() {
+        WidgetEvent::Render(_) => {
+            let settings = Settings::from_ctx(ctx);
+            Ok(vec![Op::log(settings.message)])
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+"#;
+    let source =
+        format!("use noctalia_rs::{{Context, Op, Result}};\n{handler}\n");
+    let assets = Vec::new();
+    let keys = ["message"];
+    let compiled = compile(
+        &source,
+        &Options {
+            handler: "handler",
+            entry: "strict",
+            state_key: "strict.state",
+            kind: EntryKind::Widget,
+            strings: &keys,
+            settings: &keys,
+            module: "main",
+            modules: &[],
+            native: NativeMode::Deny,
+            strict: Some(StrictOptions {
+                config: "local CONFIG = { [\"message\"] = noctalia.getConfig(\"message\") }\n",
+                translations: TRANSLATIONS,
+                assets: &assets,
+            }),
+        },
+    )
+    .expect("compile render-only handler")
+    .source;
+    assert!(!compiled.contains("body_events"), "{compiled}");
+
+    let log = |event: &str, message: &str| {
+        let mut ctx = context(event, json!({}));
+        ctx.config = json!({ "message": message });
+        noctalia_rs_luau::dispatch_strict(&ctx, &[("strict", &compiled)])
+            .expect("strict dispatch")
+            .iter()
+            .filter_map(|op| serde_json::to_value(op).ok())
+            .find(|op| op["op"] == "log")
+            .and_then(|op| op["message"].as_str().map(ToOwned::to_owned))
+            .unwrap_or_default()
+    };
+
+    let first = log("render", "one");
+    assert!(first.contains("one"), "{first}");
+    let changed = log("config_changed", "two");
+    assert!(changed.is_empty(), "config_changed logged {changed}");
+    let second = log("render", "two");
+    assert!(second.contains("two"), "{second}");
+}
+
+#[test]
+fn strict_undeclared_config_keys_read_the_host() {
+    let handler = r#"
+fn handler(ctx: &Context) -> Result<Vec<Op>> {
+    let declared = ctx.config_str("message").unwrap_or_default();
+    let external = ctx.config_str("external").unwrap_or_default();
+    Ok(vec![Op::log(format!("{declared}:{external}"))])
+}
+"#;
+    let source =
+        format!("use noctalia_rs::{{Context, Op, Result}};\n{handler}\n");
+    let assets = Vec::new();
+    let keys = ["message"];
+    let compiled = compile(
+        &source,
+        &Options {
+            handler: "handler",
+            entry: "strict",
+            state_key: "strict.state",
+            kind: EntryKind::Widget,
+            strings: &keys,
+            settings: &keys,
+            module: "main",
+            modules: &[],
+            native: NativeMode::Deny,
+            strict: Some(StrictOptions {
+                config: "local CONFIG = { [\"message\"] = noctalia.getConfig(\"message\") }\n",
+                translations: TRANSLATIONS,
+                assets: &assets,
+            }),
+        },
+    )
+    .expect("compile undeclared key")
+    .source;
+
+    let mut ctx = context("render", json!({}));
+    ctx.config = json!({ "message": "declared", "external": "host" });
+    let messages: Vec<Value> =
+        noctalia_rs_luau::dispatch_strict(&ctx, &[("strict", &compiled)])
+            .expect("strict dispatch")
+            .iter()
+            .filter_map(|op| serde_json::to_value(op).ok())
+            .collect();
+    let log = messages
+        .iter()
+        .find(|op| op["op"] == "log")
+        .expect("log op");
+    let message = log["message"].as_str().expect("message");
+    assert!(message.contains("declared"), "{message}");
+    assert!(message.contains("host"), "{message}");
+}
+
+#[test]
+fn strict_config_struct_update_with_a_keyword_field_parses() {
+    let handler = r#"
+#[derive(noctalia_rs::Config)]
+struct Settings {
+    #[config(key = "repeat", default = "x")]
+    repeat: String,
+    #[config(key = "count", default = 1)]
+    count: u32,
+}
+
+fn handler(ctx: &Context) -> Result<Vec<Op>> {
+    let settings = Settings::from_ctx(ctx);
+    let updated = Settings {
+        repeat: "assigned".to_owned(),
+        ..settings
+    };
+    Ok(vec![Op::log(format!("{}:{}", updated.repeat, updated.count))])
+}
+"#;
+    let source =
+        format!("use noctalia_rs::{{Context, Op, Result}};\n{handler}\n");
+    let assets = Vec::new();
+    let keys = ["repeat", "count"];
+    let compiled = compile(
+        &source,
+        &Options {
+            handler: "handler",
+            entry: "strict",
+            state_key: "strict.state",
+            kind: EntryKind::Widget,
+            strings: &keys,
+            settings: &keys,
+            module: "main",
+            modules: &[],
+            native: NativeMode::Deny,
+            strict: Some(StrictOptions {
+                config: "local CONFIG = { [\"repeat\"] = \"host\", [\"count\"] = 7 }\n",
+                translations: TRANSLATIONS,
+                assets: &assets,
+            }),
+        },
+    )
+    .expect("compile struct update")
+    .source;
+
+    assert!(!compiled.contains(".[\"repeat\"]"), "{compiled}");
+    let messages = ops(&compiled, "render", json!({}));
+    let log = messages
+        .iter()
+        .find(|op| op["op"] == "log")
+        .expect("log op");
+    let message = log["message"].as_str().expect("message");
+    assert!(message.contains("assigned:7"), "{message}");
+}
+
+#[test]
+fn strict_config_scalars_match_the_native_accessors() {
+    let handler = r#"
+#[derive(noctalia_rs::Config)]
+struct Settings {
+    #[config(key = "message", default = "fallback")]
+    message: String,
+    #[config(key = "count", default = 3)]
+    count: u32,
+}
+
+fn handler(ctx: &Context) -> Result<Vec<Op>> {
+    let settings = Settings::from_ctx(ctx);
+    let half = settings.count / 2;
+    Ok(vec![Op::log(format!("{}:{}", settings.message, half))])
+}
+"#;
+    let run = |config: &'static str| {
+        let source =
+            format!("use noctalia_rs::{{Context, Op, Result}};\n{handler}\n");
+        let assets = Vec::new();
+        let keys = ["message", "count"];
+        let compiled = compile(
+            &source,
+            &Options {
+                handler: "handler",
+                entry: "strict",
+                state_key: "strict.state",
+                kind: EntryKind::Widget,
+                strings: &keys,
+                settings: &keys,
+                module: "main",
+                modules: &[],
+                native: NativeMode::Deny,
+                strict: Some(StrictOptions {
+                    config,
+                    translations: TRANSLATIONS,
+                    assets: &assets,
+                }),
+            },
+        )
+        .expect("compile scalars")
+        .source;
+        let messages = ops(&compiled, "render", json!({}));
+        let log = messages
+            .iter()
+            .find(|op| op["op"] == "log")
+            .expect("log op");
+        log["message"].as_str().expect("message").to_owned()
+    };
+
+    // A decimal string is not an integer to Rust's parser, so the default holds.
+    let decimal = run(
+        "local CONFIG = { [\"message\"] = \"ok\", [\"count\"] = \"4.0\" }\n",
+    );
+    assert!(decimal.contains("ok:1"), "{decimal}");
+
+    let digits =
+        run("local CONFIG = { [\"message\"] = \"ok\", [\"count\"] = \"5\" }\n");
+    assert!(digits.contains("ok:2"), "{digits}");
+
+    // A table is not a string, so the declared default holds.
+    let table =
+        run("local CONFIG = { [\"message\"] = { a = 1 }, [\"count\"] = 9 }\n");
+    assert!(table.contains("fallback:4"), "{table}");
+}
+
+#[test]
+fn strict_config_field_named_after_a_luau_keyword_parses() {
+    let handler = r#"
+#[derive(noctalia_rs::Config)]
+struct Settings {
+    #[config(key = "repeat", default = "x")]
+    repeat: String,
+}
+
+fn handler(ctx: &Context) -> Result<Vec<Op>> {
+    let settings = Settings::from_ctx(ctx);
+    Ok(vec![Op::log(settings.repeat)])
+}
+"#;
+    let source =
+        format!("use noctalia_rs::{{Context, Op, Result}};\n{handler}\n");
+    let assets = Vec::new();
+    let keys = ["repeat"];
+    let compiled = compile(
+        &source,
+        &Options {
+            handler: "handler",
+            entry: "strict",
+            state_key: "strict.state",
+            kind: EntryKind::Widget,
+            strings: &keys,
+            settings: &keys,
+            module: "main",
+            modules: &[],
+            native: NativeMode::Deny,
+            strict: Some(StrictOptions {
+                config: "local CONFIG = { [\"repeat\"] = \"from host\" }\n",
+                translations: TRANSLATIONS,
+                assets: &assets,
+            }),
+        },
+    )
+    .expect("compile keyword field")
+    .source;
+
+    let messages = ops(&compiled, "render", json!({}));
+    let log = messages
+        .iter()
+        .find(|op| op["op"] == "log")
+        .expect("log op");
+    let message = log["message"].as_str().expect("message");
+    assert!(message.contains("from host"), "{message}");
+}
+
+#[test]
+fn strict_typed_config_reads_the_injected_table() {
+    let handler = r#"
+#[derive(noctalia_rs::Config)]
+struct Settings {
+    #[config(key = "message", default = "fallback")]
+    message: String,
+    #[config(key = "enabled", default = false)]
+    enabled: bool,
+    #[config(key = "count", default = 2)]
+    count: u32,
+}
+
+fn handler(ctx: &Context) -> Result<Vec<Op>> {
+    let settings = Settings::from_ctx(ctx);
+    Ok(vec![Op::log(format!("{}:{}:{}", settings.message, settings.enabled, settings.count))])
+}
+"#;
+    let compile_typed = |config: &'static str| {
+        let source =
+            format!("use noctalia_rs::{{Context, Op, Result}};\n{handler}\n");
+        let assets = Vec::new();
+        let keys = ["message", "enabled", "count"];
+        compile(
+            &source,
+            &Options {
+                handler: "handler",
+                entry: "strict",
+                state_key: "strict.state",
+                kind: EntryKind::Widget,
+                strings: &keys,
+                settings: &keys,
+                module: "main",
+                modules: &[],
+                native: NativeMode::Deny,
+                strict: Some(StrictOptions {
+                    config,
+                    translations: TRANSLATIONS,
+                    assets: &assets,
+                }),
+            },
+        )
+        .expect("compile typed config")
+        .source
+    };
+
+    let populated = compile_typed(
+        "local CONFIG = { [\"message\"] = \"from host\", [\"enabled\"] = false, [\"count\"] = 9 }\n",
+    );
+    assert_strict_contract(&populated);
+    let direct = populated
+        .lines()
+        .filter(|line| {
+            line.contains("noctalia.getConfig") && !line.contains("CONFIG[")
+        })
+        .count();
+    assert_eq!(direct, 0, "{populated}");
+    let messages = ops(&populated, "render", json!({}));
+    let log = messages
+        .iter()
+        .find(|op| op["op"] == "log")
+        .expect("log op");
+    let message = log["message"].as_str().expect("message");
+    assert!(message.contains("from host"), "{message}");
+    assert!(message.contains("false:9"), "{message}");
+
+    let defaults = compile_typed("local CONFIG = { [\"enabled\"] = false }\n");
+    let messages = ops(&defaults, "render", json!({}));
+    let log = messages
+        .iter()
+        .find(|op| op["op"] == "log")
+        .expect("log op");
+    let message = log["message"].as_str().expect("message");
+    assert!(message.contains("fallback"), "{message}");
+    assert!(message.contains("false:2"), "{message}");
+
+    let wrong_type = compile_typed(
+        "local CONFIG = { [\"enabled\"] = \"true\", [\"count\"] = 9 }\n",
+    );
+    let messages = ops(&wrong_type, "render", json!({}));
+    let log = messages
+        .iter()
+        .find(|op| op["op"] == "log")
+        .expect("log op");
+    let message = log["message"].as_str().expect("message");
+    assert!(message.contains("false:9"), "{message}");
+}
 
 #[test]
 fn strict_emit_matrix_parses() {

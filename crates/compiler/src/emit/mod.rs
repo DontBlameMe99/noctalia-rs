@@ -29,6 +29,7 @@ use crate::{
 
 mod batch;
 mod calls;
+mod config;
 mod constants;
 mod expressions;
 mod handles;
@@ -43,8 +44,8 @@ mod types;
 
 #[allow(unused_imports)]
 use {
-    batch::*, calls::*, expressions::*, inline::*, macros::*, methods::*,
-    native::*, ops::*, statements::*, types::*,
+    batch::*, calls::*, config::*, expressions::*, inline::*, macros::*,
+    methods::*, native::*, ops::*, statements::*, types::*,
 };
 
 pub(crate) use handles::runtime as handles_runtime;
@@ -55,6 +56,7 @@ impl<'a> Emitter<'a> {
         ctx: &syn::Ident,
         bound_event: Option<String>,
         strings: &[&str],
+        settings: &[&str],
         payload_params: &'static [PayloadParam],
         program: &'a Program,
         module: &str,
@@ -77,6 +79,7 @@ impl<'a> Emitter<'a> {
             payload_params,
             params: Vec::new(),
             strings: strings.iter().map(|key| (*key).to_owned()).collect(),
+            settings: settings.iter().map(|key| (*key).to_owned()).collect(),
             constants: HashMap::new(),
             constant_scopes: Vec::new(),
             program,
@@ -550,6 +553,7 @@ pub(crate) struct Emitter<'a> {
     payload_params: &'static [PayloadParam],
     params: Vec<&'static str>,
     strings: Vec<String>,
+    settings: Vec<String>,
     constants: Constants,
     constant_scopes: Vec<Constants>,
     program: &'a Program,

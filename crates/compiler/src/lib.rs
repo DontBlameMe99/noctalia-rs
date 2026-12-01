@@ -1,3 +1,4 @@
+pub mod config;
 mod emit;
 mod error;
 mod events;
@@ -400,6 +401,7 @@ fn compile_once(
         context,
         None,
         options.strings,
+        options.settings,
         &[],
         program,
         &module,
@@ -443,6 +445,7 @@ fn compile_once(
             context,
             Some(label.clone()),
             options.strings,
+            options.settings,
             emit::payload_params(label),
             program,
             &module,
@@ -678,12 +681,22 @@ fn compile_once(
         );
         out.push_str(&handle_runtime);
     }
+    let uses_config = bodies.iter().any(|slot| slot.body.uses_config_table);
     if let Some(strict) = &options.strict {
-        let uses_config = bodies.iter().any(|slot| slot.body.uses_config_table);
         let uses_translations =
             bodies.iter().any(|slot| slot.body.uses_translations_table);
         if uses_config {
             out.push_str(strict.config);
+            out.push_str("local function __refresh_config()\n");
+            for key in options.settings {
+                let _ = writeln!(
+                    out,
+                    "  CONFIG[{}] = noctalia.getConfig({})",
+                    quote(key),
+                    quote(key)
+                );
+            }
+            out.push_str("end\n");
         }
         if uses_translations {
             out.push_str(strict.translations);
@@ -904,6 +917,16 @@ fn compile_once(
             .or(fallback)
             .filter(|slot| !slot.body.is_empty)
         else {
+            if callback.event == "config_changed"
+                && options.strict.is_some()
+                && uses_config
+            {
+                let _ = writeln!(
+                    out,
+                    "function {}({}) __refresh_config() end",
+                    callback.function, callback.params
+                );
+            }
             continue;
         };
         let dynamic =
@@ -937,6 +960,14 @@ fn compile_once(
             && matches!(callback.function, "render" | "onFrameTick")
         {
             format!("{tick}{body}")
+        } else {
+            body
+        };
+        let body = if callback.event == "config_changed"
+            && options.strict.is_some()
+            && uses_config
+        {
+            format!("__refresh_config() {body}")
         } else {
             body
         };

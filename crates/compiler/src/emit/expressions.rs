@@ -418,8 +418,8 @@ impl<'a> Emitter<'a> {
             }
             if let Some(target) = &copied {
                 self.line(&format!(
-                    "{target}.{} = {value}",
-                    lua_key(&name.to_string())
+                    "{} = {value}",
+                    lua_member(target, &name.to_string())
                 ));
             } else {
                 fields.insert(name.to_string(), value);
@@ -1199,7 +1199,7 @@ impl<'a> Emitter<'a> {
                     .map(|(_, ty)| type_hint(ty))
             })
             .unwrap_or(Ty::OPT_VALUE);
-        let text = if is_identifier(&member) {
+        let text = if is_identifier(&member) && !is_luau_keyword(&member) {
             format!("{base}.{member}")
         } else {
             format!("{base}[{}]", quote(&member))
@@ -1259,6 +1259,15 @@ impl<'a> Emitter<'a> {
         }
         let (key, key_ty) = self.expr(&index.index)?;
         if is_config_expr(&index.expr) {
+            if self.strict() {
+                strict_config_key(&index.index)?;
+            }
+            let declared = self.strict()
+                && self.declares_config_key(key.trim_matches('"'));
+            if declared {
+                self.uses_config_table = true;
+                return Ok((format!("CONFIG[{key}]"), Ty::OPT_VALUE));
+            }
             return Ok((
                 self.coerced_string(format!("noctalia.getConfig({key})"), true),
                 Ty::OPT_VALUE,
@@ -1668,6 +1677,15 @@ pub(super) fn default_value(
                 format!("type `{name}` has no default in a compilable handler"),
             )
         })?;
+    if let Some(config) = &def.config {
+        let fields = config
+            .iter()
+            .map(|field| {
+                format!("{} = {}", lua_key(&field.name), field.default.lua())
+            })
+            .collect::<Vec<_>>();
+        return Ok(format!("{{ {} }}", fields.join(", ")));
+    }
     if !def.derives_default {
         return Err(Error::at(
             span,
@@ -1852,10 +1870,20 @@ pub(super) fn unquote(value: &str) -> String {
 }
 
 pub(super) fn lua_key(key: &str) -> String {
-    if is_identifier(key) {
+    if is_identifier(key) && !is_luau_keyword(key) {
         key.to_owned()
     } else {
         format!("[{}]", quote(key))
+    }
+}
+
+/// A field access on `base` for a name that may not be a bare identifier.
+pub(super) fn lua_member(base: &str, key: &str) -> String {
+    let name = lua_key(key);
+    if name.starts_with('[') {
+        format!("{base}{name}")
+    } else {
+        format!("{base}.{name}")
     }
 }
 
