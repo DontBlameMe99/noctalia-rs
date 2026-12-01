@@ -125,9 +125,14 @@ impl Runtime<'_> {
     /// pass a closure. A table with `__host_callback` or `__call` is the
     /// compiler's bridge form, which strict emit does not produce.
     fn reject_markers(&self, value: &LuaValue, depth: usize) -> LuaResult<()> {
-        const MAX_DEPTH: usize = 32;
-        if !self.host.strict() || depth > MAX_DEPTH {
+        const MAX_DEPTH: usize = 64;
+        if !self.host.strict() {
             return Ok(());
+        }
+        if depth > MAX_DEPTH {
+            return Err(mlua::Error::runtime(
+                "a strict value is nested deeper than 64 levels, which cannot be validated for bridge markers",
+            ));
         }
         let LuaValue::Table(table) = value else {
             return Ok(());
@@ -138,6 +143,14 @@ impl Runtime<'_> {
                     "plugin API 57 takes a function here; strict emit passed the `{key}` marker table"
                 )));
             }
+        }
+        if let LuaValue::String(_) =
+            table.raw_get::<LuaValue>(noctalia_rs::bytes::BYTES_KEY)?
+        {
+            return Err(mlua::Error::runtime(format!(
+                "plugin API 57 takes a Luau byte string; strict emit passed the `{}` marker table",
+                noctalia_rs::bytes::BYTES_KEY
+            )));
         }
         for pair in table.clone().pairs::<LuaValue, LuaValue>() {
             let (_, item) = pair?;
@@ -713,6 +726,16 @@ fn make_noctalia_table(lua: &Lua) -> LuaResult<Table> {
     })?;
     set_fn!(lua, &table, "copyToClipboard", |lua, args: Args| {
         let host = host(lua)?;
+        if host.strict()
+            && let Some(LuaValue::Table(table)) = args.first()
+            && let LuaValue::String(_) =
+                table.raw_get::<LuaValue>(noctalia_rs::bytes::BYTES_KEY)?
+        {
+            return Err(mlua::Error::runtime(format!(
+                "plugin API 57 takes a Luau byte string; strict emit passed the `{}` marker table",
+                noctalia_rs::bytes::BYTES_KEY
+            )));
+        }
         let mime = string_arg(lua, &args, 1);
         let mime = if mime.is_empty() {
             "text/plain".to_owned()

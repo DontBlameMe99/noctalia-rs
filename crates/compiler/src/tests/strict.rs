@@ -223,6 +223,629 @@ fn handler(ctx: &Context) -> Result<Vec<Op>> {
 }
 
 #[test]
+fn strict_bytes_and_utf8_text_are_raw_luau_strings() {
+    let handler = r#"
+use noctalia_rs::{Bytes, Utf8Text};
+
+fn handler(ctx: &Context) -> Result<Vec<Op>> {
+    let raw = Bytes::new(vec![0u8, 255u8]);
+    let text = Utf8Text::from_bytes(Bytes::new(vec![104u8]))?;
+    let mut ops = Vec::new();
+    ops.push(Op::copy_bytes(raw, "application/octet-stream"));
+    ops.push(Op::log(text.as_str()));
+    if ctx.event == "host_callback" {
+        return Ok(vec![Op::log("callback")]);
+    }
+    Ok(ops)
+}
+"#;
+    let output = compile_strict(handler, &[]).expect("compile");
+    assert!(output.contains("string.char(0, 255)"), "{output}");
+    assert!(output.contains("string.char(104)"), "{output}");
+    assert!(output.contains("__check_utf8("), "{output}");
+    assert!(
+        output.contains("local function __check_utf8(value)"),
+        "{output}"
+    );
+    assert!(
+        !output.contains("__noctalia_rs_bytes"),
+        "a marker crossed the strict ABI: {output}"
+    );
+}
+
+#[test]
+fn strict_rejects_an_out_of_range_byte_literal_at_its_span() {
+    let handler = r#"
+use noctalia_rs::Bytes;
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let raw = Bytes::new(vec![256u8]);
+    Ok(vec![Op::log(raw.len().to_string())])
+}
+"#;
+    let error = compile_strict(handler, &[]).expect_err("range");
+    let span = error.strip_prefix("widget.rs:").expect("file:line:column");
+    let mut numbers = span.split(':');
+    let line = numbers
+        .next()
+        .expect("line")
+        .parse::<usize>()
+        .expect("number");
+    let column = numbers
+        .next()
+        .expect("column")
+        .parse::<usize>()
+        .expect("number");
+    assert!(line > 0 && column > 0, "{error}");
+    assert!(error.contains("outside 0..=255"), "{error}");
+    assert!(!error.contains("string.char(256)"), "{error}");
+}
+
+#[test]
+fn strict_bytes_reject_json_encoding_and_validate_as_str() {
+    let encode = r#"
+use noctalia_rs::Bytes;
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let raw = Bytes::new(vec![255u8]);
+    Ok(vec![Op::log(serde_json::to_string(&raw)?)])
+}
+"#;
+    let error = compile_strict(encode, &[]).expect_err("no byte JSON");
+    assert!(
+        error.contains("UTF-8 validation"),
+        "missing file:line:column: {error}"
+    );
+    assert!(error.contains("widget.rs:"), "{error}");
+    assert!(!error.contains("__noctalia_rs_bytes"), "{error}");
+
+    let checked = r#"
+use noctalia_rs::Bytes;
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let raw = Bytes::new(vec![255u8]);
+    Ok(vec![Op::log(raw.as_str().unwrap_or("fallback"))])
+}
+"#;
+    let output = compile_strict(checked, &[]).expect("compile");
+    assert!(output.contains("__check_utf8("), "{output}");
+    assert!(
+        output.contains("if __error ~= nil then return nil end"),
+        "{output}"
+    );
+}
+
+#[test]
+fn strict_utf8_text_accepts_byte_array_literals() {
+    let handler = r#"
+use noctalia_rs::Utf8Text;
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let text = Utf8Text::try_from(&[104u8]).unwrap();
+    Ok(vec![Op::log(text.as_str())])
+}
+"#;
+    let output = compile_strict(handler, &[]).expect("compile");
+    assert!(output.contains("string.char(104)"), "{output}");
+    assert!(output.contains("__check_utf8("), "{output}");
+    assert!(
+        !output.contains("__check_utf8({ 104 })"),
+        "a byte array became a table: {output}"
+    );
+}
+
+#[test]
+fn strict_json_macro_rejects_nested_bytes() {
+    let handler = r#"
+use noctalia_rs::Bytes;
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let value = json!({ "body": Bytes::new(vec![255u8]) });
+    Ok(vec![Op::log(value.to_string())])
+}
+"#;
+    let error = compile_strict(handler, &[]).expect_err("nested bytes");
+    assert!(error.contains("widget.rs:"), "{error}");
+    assert!(error.contains("cannot be placed in json!"), "{error}");
+    assert!(!error.contains("__noctalia_rs_bytes"), "{error}");
+}
+
+#[test]
+fn strict_json_rejects_bytes_inside_containers() {
+    let vectored = r#"
+use noctalia_rs::Bytes;
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let value = vec![Bytes::new(vec![255u8])];
+    Ok(vec![Op::log(serde_json::to_string(&value)?)])
+}
+"#;
+    let error = compile_strict(vectored, &[]).expect_err("vectored bytes");
+    assert!(error.contains("widget.rs:"), "{error}");
+    assert!(error.contains("UTF-8 validation"), "{error}");
+
+    let tupled = r#"
+use noctalia_rs::Bytes;
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let value = json!({ "payload": (Bytes::new(vec![255u8]),) });
+    Ok(vec![Op::log(value.to_string())])
+}
+"#;
+    let error = compile_strict(tupled, &[]).expect_err("tupled bytes");
+    assert!(error.contains("cannot be placed in json!"), "{error}");
+}
+
+#[test]
+fn strict_rejects_a_byte_vector_without_a_literal() {
+    let handler = r#"
+use noctalia_rs::Bytes;
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let raw = Bytes::new(Vec::with_capacity(1));
+    Ok(vec![Op::log(raw.len().to_string())])
+}
+"#;
+    let error = compile_strict(handler, &[]).expect_err("byte vector");
+    assert!(error.contains("widget.rs:"), "{error}");
+    assert!(error.contains("byte array literal"), "{error}");
+}
+
+#[test]
+fn strict_text_try_from_text_returns_two_values() {
+    let handler = r#"
+use noctalia_rs::Utf8Text;
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let text = Utf8Text::try_from("hi")?;
+    Ok(vec![Op::log(text.as_str())])
+}
+"#;
+    let output = compile_strict(handler, &[]).expect("compile");
+    assert!(
+        output.contains(
+            "local __t1, __t2 = (function() return \"hi\", nil end)()"
+        ),
+        "{output}"
+    );
+    assert!(
+        !output.contains("= (\"hi\", nil)"),
+        "a parenthesized list cannot parse: {output}"
+    );
+}
+
+#[test]
+fn strict_text_formatting_rejects_byte_counted_width_and_precision() {
+    let aligned = r#"
+use noctalia_rs::Utf8Text;
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let text = Utf8Text::new("h");
+    Ok(vec![Op::log(format!("[{:4}]", text))])
+}
+"#;
+    let error = compile_strict(aligned, &[]).expect_err("width");
+    assert!(
+        error.starts_with(&format!(
+            "widget.rs:{}:{}:",
+            format_line(aligned),
+            format_column(aligned)
+        )),
+        "the diagnostic should point at the format string: {error}"
+    );
+    assert!(error.contains("counts bytes"), "{error}");
+
+    let precise = r#"
+use noctalia_rs::Utf8Text;
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let text = Utf8Text::new("é");
+    Ok(vec![Op::log(format!("{:.1}", text))])
+}
+"#;
+    let error = compile_strict(precise, &[]).expect_err("precision");
+    assert!(
+        error.starts_with(&format!(
+            "widget.rs:{}:{}:",
+            format_line(precise),
+            format_column(precise)
+        )),
+        "the diagnostic should point at the format string: {error}"
+    );
+    assert!(error.contains("counts bytes"), "{error}");
+}
+
+/// The line a handler's `format!` call lands on once the test harness
+/// prepends its `use` lines.
+fn format_line(handler: &str) -> usize {
+    handler
+        .lines()
+        .position(|line| line.contains("format!("))
+        .map_or(1, |index| index + 4)
+}
+
+/// The column of the format string literal, counted from one.
+fn format_column(handler: &str) -> usize {
+    let line = handler
+        .lines()
+        .find(|line| line.contains("format!("))
+        .unwrap_or_default();
+    let start = line
+        .find("format!(")
+        .map_or(0, |index| index + "format!(".len());
+    let quote = line[start..].find('"').map_or(0, |index| index + start);
+    quote.saturating_add(1)
+}
+
+#[test]
+fn strict_json_allows_a_byte_length_and_plain_text_formatting() {
+    let handler = r#"
+use noctalia_rs::{Bytes, Utf8Text};
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let size = Bytes::new(vec![255u8]).len();
+    let text = Utf8Text::new("h");
+    let value = json!({ "size": size, "text": text.as_str() });
+    Ok(vec![Op::log(value.to_string())])
+}
+"#;
+    let output = compile_strict(handler, &[]).expect("compile");
+    assert!(output.contains("(json.encode(value))"), "{output}");
+}
+
+#[test]
+fn strict_json_rejects_bytes_in_a_bound_tuple() {
+    let handler = r#"
+use noctalia_rs::Bytes;
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let payload = (Bytes::new(vec![255u8]),);
+    let value = json!({ "payload": payload });
+    Ok(vec![Op::log(value.to_string())])
+}
+"#;
+    let error = compile_strict(handler, &[]).expect_err("bound tuple");
+    assert!(error.contains("cannot be placed in json!"), "{error}");
+}
+
+#[test]
+fn strict_json_rejects_bytes_in_a_bound_array() {
+    let handler = r#"
+use noctalia_rs::Bytes;
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let payload = [Bytes::new(vec![255u8])];
+    let value = json!({ "payload": payload });
+    Ok(vec![Op::log(value.to_string())])
+}
+"#;
+    let error = compile_strict(handler, &[]).expect_err("bound array");
+    assert!(error.contains("cannot be placed in json!"), "{error}");
+}
+
+#[test]
+fn strict_json_rejects_a_byte_carrying_method_result() {
+    let handler = r#"
+use noctalia_rs::Bytes;
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let value = json!({ "payload": vec![Bytes::new(vec![255u8])].clone() });
+    Ok(vec![Op::log(value.to_string())])
+}
+"#;
+    let error = compile_strict(handler, &[]).expect_err("cloned bytes");
+    assert!(error.contains("cannot be placed in json!"), "{error}");
+}
+
+#[test]
+fn strict_write_format_error_points_at_the_format_string() {
+    let handler = r#"
+use noctalia_rs::Utf8Text;
+
+fn handler(ctx: &Context) -> Result<Vec<Op>> {
+    let path = ctx.plugin_dir().join("log.txt");
+    let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+    let text = Utf8Text::new("x");
+    let _ = writeln!(
+        file,
+        "{:.1}",
+        text
+    );
+    Ok(vec![Op::log("done")])
+}
+"#;
+    let error = compile_strict(handler, &[]).expect_err("write precision");
+    assert!(
+        error.starts_with(&format!(
+            "widget.rs:{}:{}:",
+            spec_line(handler, "{:.1}"),
+            spec_column(handler, "{:.1}")
+        )),
+        "the diagnostic should point at the format string, not the writer: {error}"
+    );
+}
+
+/// Line of a literal inside a handler, offset by the harness preamble.
+fn spec_line(handler: &str, needle: &str) -> usize {
+    handler
+        .lines()
+        .position(|line| line.contains(needle))
+        .map_or(1, |index| index + 4)
+}
+
+/// Column of a literal inside a handler, counted from one.
+fn spec_column(handler: &str, needle: &str) -> usize {
+    handler
+        .lines()
+        .find(|line| line.contains(needle))
+        .and_then(|line| line.find('"'))
+        .map_or(1, |index| index + 1)
+}
+
+#[test]
+fn strict_list_index_keeps_the_byte_element_type() {
+    let handler = r#"
+use noctalia_rs::Bytes;
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let byte = vec![Bytes::new(vec![65u8])][0][0];
+    Ok(vec![Op::log(byte.to_string())])
+}
+"#;
+    let output = compile_strict(handler, &[]).expect("compile");
+    assert!(output.contains("string.byte("), "{output}");
+}
+
+#[test]
+fn strict_text_chars_iterate_characters() {
+    let handler = r#"
+use noctalia_rs::Utf8Text;
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let text = Utf8Text::new("é");
+    Ok(vec![Op::log(text.chars().count().to_string())])
+}
+"#;
+    let output = compile_strict(handler, &[]).expect("compile");
+    assert!(output.contains("utf8.codes("), "{output}");
+}
+
+#[test]
+fn strict_json_rejects_bytes_in_a_bound_nested_list() {
+    let handler = r#"
+use noctalia_rs::Bytes;
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let rows = vec![vec![Bytes::new(vec![255u8])]];
+    let encoded = serde_json::to_string(&rows)?;
+    Ok(vec![Op::log(encoded)])
+}
+"#;
+    let error = compile_strict(handler, &[]).expect_err("nested bytes");
+    assert!(error.contains("UTF-8 validation"), "{error}");
+}
+
+#[test]
+fn strict_json_rejects_bytes_in_a_mixed_tuple() {
+    let handler = r#"
+use noctalia_rs::Bytes;
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let payload = (Bytes::new(vec![255u8]), 1);
+    let value = json!({ "payload": payload });
+    Ok(vec![Op::log(value.to_string())])
+}
+"#;
+    let error = compile_strict(handler, &[]).expect_err("mixed tuple");
+    assert!(error.contains("cannot be placed in json!"), "{error}");
+}
+
+#[test]
+fn strict_json_allows_an_inline_utf8_conversion() {
+    let handler = r#"
+use noctalia_rs::{Bytes, Utf8Text};
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let value = json!({ "payload": (Utf8Text::from_bytes(Bytes::new(vec![104u8]))?,) });
+    let _ = value;
+    Ok(vec![Op::log("ok")])
+}
+"#;
+    let output = compile_strict(handler, &[]).expect("compile");
+    assert!(output.contains("__check_utf8("), "{output}");
+}
+
+#[test]
+fn strict_nested_byte_lists_keep_their_list_type() {
+    let handler = r#"
+use noctalia_rs::Bytes;
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let rows = vec![vec![Bytes::new(vec![65u8])]];
+    let sizes = rows.iter().map(|row| row[0].len()).collect::<Vec<_>>();
+    Ok(vec![Op::log(sizes.len().to_string())])
+}
+"#;
+    let output = compile_strict(handler, &[]).expect("compile");
+    assert!(
+        !output.contains("string.byte("),
+        "a nested list was read as bytes: {output}"
+    );
+    assert!(
+        output.contains("count_keys("),
+        "row stayed unknown: {output}"
+    );
+}
+
+#[test]
+fn strict_nested_byte_index_reads_the_byte() {
+    let handler = r#"
+use noctalia_rs::Bytes;
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let byte = vec![vec![Bytes::new(vec![65u8])]][0][0][0];
+    Ok(vec![Op::log(byte.to_string())])
+}
+"#;
+    let output = compile_strict(handler, &[]).expect("compile");
+    assert!(output.contains("string.byte("), "{output}");
+}
+
+#[test]
+fn strict_json_allows_an_empty_array() {
+    let handler = r#"
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let payload: [u8; 0] = [];
+    let value = json!({ "payload": payload });
+    Ok(vec![Op::log(value.to_string())])
+}
+"#;
+    let output = compile_strict(handler, &[]).expect("compile");
+    assert!(output.contains("(json.encode(value))"), "{output}");
+}
+
+#[test]
+fn strict_deep_byte_index_reads_the_byte() {
+    let handler = r#"
+use noctalia_rs::Bytes;
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let byte = vec![vec![vec![Bytes::new(vec![65u8])]]][0][0][0][0];
+    Ok(vec![Op::log(byte.to_string())])
+}
+"#;
+    let output = compile_strict(handler, &[]).expect("compile");
+    assert!(output.contains("string.byte("), "{output}");
+}
+
+#[test]
+fn strict_empty_sibling_list_keeps_the_element_depth() {
+    for handler in [
+        r#"
+use noctalia_rs::Bytes;
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let byte = vec![vec![Bytes::new(vec![65u8])], vec![]][0][0][0];
+    Ok(vec![Op::log(byte.to_string())])
+}
+"#,
+        r#"
+use noctalia_rs::Bytes;
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let byte = vec![vec![], vec![Bytes::new(vec![65u8])]][1][0][0];
+    Ok(vec![Op::log(byte.to_string())])
+}
+"#,
+    ] {
+        let output = compile_strict(handler, &[]).expect("compile");
+        assert!(output.contains("string.byte("), "{output}");
+    }
+}
+
+#[test]
+fn strict_empty_only_subtree_does_not_clear_the_depth() {
+    let handler = r#"
+use noctalia_rs::Bytes;
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let byte = vec![
+        vec![vec![]],
+        vec![vec![Bytes::new(vec![65u8])]],
+    ][1][0][0][0];
+    Ok(vec![Op::log(byte.to_string())])
+}
+"#;
+    let output = compile_strict(handler, &[]).expect("compile");
+    assert!(output.contains("string.byte("), "{output}");
+}
+
+#[test]
+fn strict_empty_array_is_not_a_byte_list() {
+    let handler = r#"
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let empty: [u8; 0] = [];
+    let first = empty[0];
+    Ok(vec![Op::log(first.to_string())])
+}
+"#;
+    let output = compile_strict(handler, &[]).expect("compile");
+    assert!(
+        !output.contains("string.byte("),
+        "an empty array was read as bytes: {output}"
+    );
+}
+
+#[test]
+fn strict_list_index_of_bytes_reads_one_byte() {
+    let handler = r#"
+use noctalia_rs::Bytes;
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let rows = vec![Bytes::new(vec![65u8])];
+    let first = rows[0][0];
+    Ok(vec![Op::log(first.to_string())])
+}
+"#;
+    let output = compile_strict(handler, &[]).expect("compile");
+    assert!(
+        output.contains("string.byte("),
+        "a byte list was not read as bytes: {output}"
+    );
+}
+
+#[test]
+fn strict_rsplit_splits_an_empty_separator_at_characters() {
+    let handler = r#"
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let parts: Vec<&str> = "ab".rsplit("").collect();
+    Ok(vec![Op::log(parts.len().to_string())])
+}
+"#;
+    let output = compile_strict(handler, &[]).expect("compile");
+    assert!(output.contains("utf8.codes("), "{output}");
+    assert!(
+        !output.contains("__out[1] = __s"),
+        "an empty separator still returns the whole string: {output}"
+    );
+}
+
+#[test]
+fn strict_byte_index_reads_one_byte() {
+    let handler = r#"
+use noctalia_rs::Utf8Text;
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let text = Utf8Text::new("h");
+    let first = text.as_bytes()[0];
+    Ok(vec![Op::log(first.to_string())])
+}
+"#;
+    let output = compile_strict(handler, &[]).expect("compile");
+    assert!(output.contains("string.byte("), "{output}");
+    assert!(output.contains("byte index out of bounds"), "{output}");
+}
+
+#[test]
+fn strict_utf8_text_supports_exact_string_searches() {
+    let handler = r#"
+use noctalia_rs::Utf8Text;
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let text = Utf8Text::new("hi");
+    let at = text.find("h").unwrap_or_default();
+    let last = text.rfind("i").unwrap_or_default();
+    let _ = text.split_once("i");
+    let _ = text.rsplit("i");
+    Ok(vec![Op::log(format!("{at}{last}"))])
+}
+"#;
+    let output = compile_strict(handler, &[]).expect("compile");
+    assert!(output.contains("string.find("), "{output}");
+    assert!(output.contains("string.sub("), "{output}");
+}
+
+#[test]
 fn strict_acceptance_methods_report_booleans() {
     let handler = r#"
 fn handler(ctx: &Context) -> Result<Vec<Op>> {

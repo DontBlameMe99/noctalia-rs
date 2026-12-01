@@ -201,14 +201,23 @@ impl<'a> Emitter<'a> {
             {
                 let mut values = Vec::new();
                 let mut shapes = Vec::new();
+                let mut all_bytes = true;
+                let mut any_bytes = false;
                 for argument in &args {
                     let (text, ty) = self.expr(argument)?;
+                    all_bytes = all_bytes && ty.base == Base::Bytes;
+                    any_bytes = any_bytes || ty.base == Base::Bytes || ty.bytes;
                     shapes.push(TupleShape::Leaf(ty));
                     values.push(text);
                 }
                 let text = format!("{{ {} }}", values.join(", "));
                 self.tuple_expr_shapes.insert(text.clone(), shapes);
-                return Ok((text, Ty::VALUE));
+                let ty = Ty {
+                    element: all_bytes.then_some(Base::Bytes),
+                    bytes: any_bytes,
+                    ..Ty::VALUE
+                };
+                return Ok((text, ty));
             }
             match name.as_str() {
                 name @ ("Some" | "Option::Some")
@@ -261,6 +270,17 @@ impl<'a> Emitter<'a> {
                     if self.strict() && args.len() == 1 =>
                 {
                     return self.byte_string(arg(&args, 0, call)?);
+                }
+                "Bytes::new" | "Bytes::from" if args.len() == 1 => {
+                    return self.byte_string(arg(&args, 0, call)?);
+                }
+                "Utf8Text::new" | "Utf8Text::from" if args.len() == 1 => {
+                    return self.utf8_text(arg(&args, 0, call)?, call, false);
+                }
+                "Utf8Text::from_bytes" | "Utf8Text::try_from"
+                    if args.len() == 1 =>
+                {
+                    return self.utf8_text(arg(&args, 0, call)?, call, true);
                 }
                 _ => {}
             }
@@ -347,10 +367,29 @@ impl<'a> Emitter<'a> {
             if name == "from_str" || name == "serde_json::from_str" {
                 let text = self.expr(arg(&args, 0, call)?)?.0;
                 let base = json_parse_base(call)?;
+                if matches!(base, Base::Bytes | Base::Text) {
+                    return Ok((
+                        format!(
+                            "(function(__value) if type(__value) ~= \"string\" then return nil, \"expected a JSON string\" end return __value end)(json.decode({text}))"
+                        ),
+                        Ty::result(base),
+                    ));
+                }
                 return Ok((format!("json.decode({text})"), Ty::result(base)));
             }
             if name == "serde_json::to_string" {
-                let text = self.expr(arg(&args, 0, call)?)?.0;
+                let argument = arg(&args, 0, call)?;
+                let (text, value_ty) = self.expr(argument)?;
+                if self.strict()
+                    && (value_ty.base == Base::Bytes
+                        || value_ty.bytes
+                        || self.carries_bytes(argument))
+                {
+                    return Err(Error::at(
+                        call.span(),
+                        "Bytes cannot be JSON encoded without UTF-8 validation; convert to Utf8Text first",
+                    ));
+                }
                 return Ok((format!("(json.encode({text}))"), Ty::STR));
             }
             if matches!(name.rsplit("::").next(), Some("from_iter"))
@@ -610,7 +649,57 @@ impl<'a> Emitter<'a> {
     ///
     /// A byte array becomes `string.char(...)` so it stays a Lua string. Any
     /// other expression (a `String`, `&str`, or a value already carrying
-    /// bytes) is used as is.
+    /// bytes) is used as is. Literal elements outside `0..=255` fail here
+    /// Whether an expression can carry raw bytes into a JSON encoder.
+    ///
+    /// Only aggregates are inspected, plus a direct byte constructor. A call,
+    /// method result or arithmetic expression is judged by its own emitted
+    /// type at the boundary, so `Bytes::new(..).len()` stays a number.
+    pub(super) fn carries_bytes(&self, expr: &Expr) -> bool {
+        match strip_reference(expr) {
+            Expr::Call(call) => matches!(
+                path_last_name(&call.func).as_deref(),
+                Some(
+                    "Bytes::new"
+                        | "Bytes::from"
+                        | "ByteBuf::new"
+                        | "ByteBuf::from"
+                )
+            ),
+            Expr::Macro(mac) => {
+                macro_name(mac) == "vec"
+                    && parse_vec(mac).is_ok_and(|items| {
+                        items.iter().any(|item| self.carries_bytes(item))
+                    })
+            }
+            Expr::Array(array) => {
+                array.elems.iter().any(|item| self.carries_bytes(item))
+            }
+            Expr::Tuple(tuple) => {
+                tuple.elems.iter().any(|item| self.carries_bytes(item))
+            }
+            Expr::Path(path) => path
+                .path
+                .get_ident()
+                .and_then(|name| self.lookup(&name.to_string()))
+                .is_some_and(|ty| {
+                    ty.base == Base::Bytes
+                        || ty.bytes
+                        || ty.element == Some(Base::Bytes)
+                }),
+            Expr::Try(item) => self.carries_bytes(&item.expr),
+            Expr::Cast(cast) => self.carries_bytes(&cast.expr),
+            Expr::Paren(paren) => self.carries_bytes(&paren.expr),
+            Expr::Group(group) => self.carries_bytes(&group.expr),
+            Expr::Struct(item) => item
+                .fields
+                .iter()
+                .any(|field| self.carries_bytes(&field.expr)),
+            _ => false,
+        }
+    }
+
+    /// instead of producing an invalid Luau string.
     fn byte_string(&mut self, expr: &Expr) -> Result<(String, Ty), Error> {
         let inner = strip_reference(expr);
         let items = match inner {
@@ -618,30 +707,87 @@ impl<'a> Emitter<'a> {
             Expr::Array(array) => {
                 array.elems.iter().cloned().collect::<Vec<_>>()
             }
-            _ => return self.expr(expr),
+            _ => {
+                let (text, ty) = self.expr(expr)?;
+                if !matches!(ty.base, Base::Str | Base::Text | Base::Bytes) {
+                    return Err(Error::at(
+                        expr.span(),
+                        "byte values must be a byte array literal or a Luau string; a byte vector has no exact representation",
+                    ));
+                }
+                return Ok((
+                    text,
+                    Ty {
+                        bytes: true,
+                        ..Ty::BYTES
+                    },
+                ));
+            }
         };
         let mut values = Vec::new();
-        let mut all_literals = true;
         for item in &items {
             let Expr::Lit(ExprLit {
                 lit: Lit::Int(value),
                 ..
             }) = strip_reference(item)
             else {
-                all_literals = false;
-                break;
+                return Err(Error::at(
+                    item.span(),
+                    "byte array elements must be integer literals in 0..=255 for an exact Luau string",
+                ));
             };
-            values.push(value.base10_parse::<u32>()?.to_string());
+            let byte = value.base10_parse::<u32>()?;
+            if byte > u32::from(u8::MAX) {
+                return Err(Error::at(
+                    item.span(),
+                    format!("byte literal {byte} is outside 0..=255"),
+                ));
+            }
+            values.push(byte.to_string());
         }
-        if all_literals {
-            return Ok((
-                format!("string.char({})", values.join(", ")),
-                Ty::STR,
+        Ok((
+            format!("string.char({})", values.join(", ")),
+            Ty {
+                bytes: true,
+                ..Ty::BYTES
+            },
+        ))
+    }
+
+    /// Emits `Utf8Text` as a Luau string. A value already known to be text is
+    /// used as is. Bytes are checked by a generated local function that
+    /// returns `(text, error)` for Rust's `Result` lowering.
+    fn utf8_text(
+        &mut self,
+        expr: &Expr,
+        call: &ExprCall,
+        result: bool,
+    ) -> Result<(String, Ty), Error> {
+        let inner = strip_reference(expr);
+        let (text, ty) = if matches!(inner, Expr::Array(_))
+            || matches!(inner, Expr::Macro(mac) if macro_name(mac) == "vec")
+        {
+            self.byte_string(expr)?
+        } else {
+            self.expr(expr)?
+        };
+        if matches!(ty.base, Base::Text | Base::Str | Base::Path) {
+            if result {
+                return Ok((
+                    format!("(function() return {text}, nil end)()"),
+                    Ty::result(Base::Text),
+                ));
+            }
+            return Ok((text, Ty::TEXT));
+        }
+        if !result {
+            return Err(Error::at(
+                call.span(),
+                "Utf8Text::new needs text; use Utf8Text::from_bytes for validation",
             ));
         }
-        let list = self.list(&items)?.0;
-        self.uses_unpack = true;
-        Ok((format!("string.char(__unpack({list}))"), Ty::STR))
+        self.uses_utf8_check = true;
+        Ok((format!("__check_utf8({text})"), Ty::result(Base::Text)))
     }
 
     /// A real callback value for strict emit.

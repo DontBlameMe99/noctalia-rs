@@ -6,11 +6,43 @@ impl<'a> Emitter<'a> {
         items: &[Expr],
     ) -> Result<(String, Ty), Error> {
         if items.is_empty() {
-            return Ok((empty_array(), Ty::LIST));
+            return Ok((
+                empty_array(),
+                Ty {
+                    empty: true,
+                    ..Ty::LIST
+                },
+            ));
         }
         let mut values = Vec::new();
+        let mut all_bytes = true;
+        let mut any_bytes = false;
+        let mut only_empty = true;
+        let mut depth = 0u8;
         for item in items {
             let (text, item_ty) = self.expr(item)?;
+            all_bytes = all_bytes && item_ty.base == Base::Bytes;
+            let child = if item_ty.base == Base::Bytes {
+                0
+            } else if item_ty.base == Base::List && item_ty.element_bytes > 0 {
+                item_ty.element_bytes
+            } else {
+                u8::MAX
+            };
+            if item_ty.empty {
+                all_bytes = false;
+            } else {
+                only_empty = false;
+                depth = if depth == 0 {
+                    child
+                } else if depth == child {
+                    depth
+                } else {
+                    u8::MAX
+                };
+            }
+            any_bytes =
+                any_bytes || item_ty.base == Base::Bytes || item_ty.bytes;
             if text.is_empty() {
                 continue;
             }
@@ -23,7 +55,21 @@ impl<'a> Emitter<'a> {
             )?;
             values.push(text);
         }
-        Ok((format!("{{ {} }}", values.join(", ")), Ty::LIST))
+        let known = !only_empty && depth != u8::MAX;
+        let ty = Ty {
+            element: if all_bytes {
+                Some(Base::Bytes)
+            } else if known && depth > 1 {
+                Some(Base::List)
+            } else {
+                None
+            },
+            bytes: any_bytes,
+            element_bytes: if !known { 0 } else { depth.saturating_add(1) },
+            empty: only_empty,
+            ..Ty::LIST
+        };
+        Ok((format!("{{ {} }}", values.join(", ")), ty))
     }
 
     pub(super) fn expr(&mut self, expr: &Expr) -> Result<(String, Ty), Error> {
@@ -70,7 +116,7 @@ impl<'a> Emitter<'a> {
                     }) =>
             {
                 let (text, ty) = self.expr(&call.receiver)?;
-                if ty.base == Base::Str {
+                if matches!(ty.base, Base::Str | Base::Text) {
                     return Ok((text, ty));
                 }
                 if self.is_chars(&text) {
@@ -91,7 +137,7 @@ impl<'a> Emitter<'a> {
                     ));
                 }
                 let (source, ty) = self.expr(&call.receiver)?;
-                if ty.base != Base::Str {
+                if !matches!(ty.base, Base::Str | Base::Text) {
                     return self.method(call);
                 }
                 let value = self.temp();
@@ -308,8 +354,37 @@ impl<'a> Emitter<'a> {
             }
             Expr::Array(array) => {
                 let mut values = Vec::new();
+                let mut all_bytes = true;
+                let mut any_bytes = false;
+                let mut only_empty = true;
+                let mut depth = 0u8;
                 for item in &array.elems {
                     let (text, item_ty) = self.expr(item)?;
+                    all_bytes = all_bytes && item_ty.base == Base::Bytes;
+                    let child = if item_ty.base == Base::Bytes {
+                        0
+                    } else if item_ty.base == Base::List
+                        && item_ty.element_bytes > 0
+                    {
+                        item_ty.element_bytes
+                    } else {
+                        u8::MAX
+                    };
+                    if item_ty.empty {
+                        all_bytes = false;
+                    } else {
+                        only_empty = false;
+                        depth = if depth == 0 {
+                            child
+                        } else if depth == child {
+                            depth
+                        } else {
+                            u8::MAX
+                        };
+                    }
+                    any_bytes = any_bytes
+                        || item_ty.base == Base::Bytes
+                        || item_ty.bytes;
                     reject_null(
                         &text,
                         item_ty,
@@ -321,7 +396,28 @@ impl<'a> Emitter<'a> {
                         values.push(text);
                     }
                 }
-                Ok((format!("{{ {} }}", values.join(", ")), Ty::LIST))
+                let empty = array.elems.is_empty();
+                let known = !empty && !only_empty && depth != u8::MAX;
+                let ty = Ty {
+                    element: if empty {
+                        None
+                    } else if all_bytes {
+                        Some(Base::Bytes)
+                    } else if known && depth > 1 {
+                        Some(Base::List)
+                    } else {
+                        None
+                    },
+                    bytes: any_bytes,
+                    element_bytes: if known {
+                        depth.saturating_add(1)
+                    } else {
+                        0
+                    },
+                    empty: empty || only_empty,
+                    ..Ty::LIST
+                };
+                Ok((format!("{{ {} }}", values.join(", ")), ty))
             }
             Expr::Tuple(tuple) if tuple.elems.is_empty() => {
                 Ok(("nil".to_owned(), Ty::VOID))
@@ -329,15 +425,24 @@ impl<'a> Emitter<'a> {
             Expr::Tuple(tuple) => {
                 let mut values = Vec::new();
                 let mut types = Vec::new();
+                let mut all_bytes = true;
+                let mut any_bytes = false;
                 for element in &tuple.elems {
                     let (text, ty) = self.expr(element)?;
+                    all_bytes = all_bytes && ty.base == Base::Bytes;
+                    any_bytes = any_bytes || ty.base == Base::Bytes || ty.bytes;
                     types.push(TupleShape::Leaf(ty));
                     values.push(text);
                 }
                 let text = format!("{{ {} }}", values.join(", "));
                 self.tuple_expr_shapes.insert(text.clone(), types.clone());
                 self.tuple_types.insert(text.clone(), types);
-                Ok((text, Ty::LIST))
+                let ty = Ty {
+                    element: all_bytes.then_some(Base::Bytes),
+                    bytes: any_bytes,
+                    ..Ty::LIST
+                };
+                Ok((text, ty))
             }
             other => Err(Error::at(
                 other.span(),
@@ -1281,16 +1386,39 @@ impl<'a> Emitter<'a> {
                 Ty::OPT_VALUE,
             ));
         }
-        let (base, _) = self.expr(&index.expr)?;
+        let (base, base_ty) = self.expr(&index.expr)?;
+        if base_ty.base == Base::Bytes {
+            if key_ty.base != Base::Int {
+                return Err(Error::at(
+                    index.index.span(),
+                    "byte slices are indexed by an integer",
+                ));
+            }
+            return Ok((
+                format!(
+                    "(function(__bytes, __index) if __index < 0 or __index >= #__bytes then error(\"byte index out of bounds\") end return string.byte(__bytes, __index + 1) end)({base}, {key})"
+                ),
+                Ty::INT,
+            ));
+        }
         let base = if base.starts_with('{') {
             format!("({base})")
         } else {
             base
         };
+        let element = match base_ty.element_bytes {
+            0 => Ty::OPT_VALUE,
+            1 => Ty::opt(Base::Bytes),
+            depth => Ty {
+                element: Some(Base::List),
+                element_bytes: depth.saturating_sub(1),
+                ..Ty::LIST
+            },
+        };
         if key_ty.base == Base::Int {
-            Ok((format!("{base}[({key}) + 1]"), Ty::OPT_VALUE))
+            Ok((format!("{base}[({key}) + 1]"), element))
         } else {
-            Ok((format!("{base}[{key}]"), Ty::OPT_VALUE))
+            Ok((format!("{base}[{key}]"), element))
         }
     }
 

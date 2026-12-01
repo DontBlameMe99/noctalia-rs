@@ -110,8 +110,12 @@ impl<'a> Emitter<'a> {
                         ));
                     };
                     match spec {
-                        Some(spec) => pieces
-                            .push(format_specifier(value, ty, &spec, mac)?),
+                        Some(spec) => pieces.push(format_specifier(
+                            value,
+                            ty,
+                            &spec,
+                            parsed.span,
+                        )?),
                         None => pieces.push(format_piece(value, ty)),
                     }
                 }
@@ -318,6 +322,16 @@ impl<'a> Emitter<'a> {
                     return Ok(("nil".to_owned(), Ty::NULL));
                 }
                 let (text, ty) = self.expr(expr)?;
+                if self.strict()
+                    && (ty.base == Base::Bytes
+                        || ty.bytes
+                        || self.carries_bytes(expr))
+                {
+                    return Err(Error::at(
+                        expr.span(),
+                        "Bytes cannot be placed in json!; convert to Utf8Text first",
+                    ));
+                }
                 if ty.is_numeric() {
                     return Ok((text, ty));
                 }
@@ -340,11 +354,11 @@ fn format_specifier(
     value: String,
     ty: Ty,
     spec: &str,
-    mac: &ExprMacro,
+    span: proc_macro2::Span,
 ) -> Result<String, Error> {
     let unsupported = || {
         Error::at(
-            mac.span(),
+            span,
             format!(
                 "format specifier `{spec}` is not supported by the Luau compiler"
             ),
@@ -360,14 +374,14 @@ fn format_specifier(
             }
             Base::Value => {
                 return Err(Error::at(
-                    mac.span(),
+                    span,
                     "`{:?}` on a JSON value has no Luau equivalent: Rust prints `String(\"x\")` and `Number(1)`",
                 ));
             }
             _ => return Err(unsupported()),
         }
     }
-    let mut left = ty.base == Base::Str;
+    let mut left = matches!(ty.base, Base::Str | Base::Text);
     let mut plus = false;
     let mut rest = spec;
     while let Some(first) = rest.chars().next() {
@@ -388,6 +402,16 @@ fn format_specifier(
     if plus && !ty.is_numeric() {
         return Err(unsupported());
     }
+    if ty.base == Base::Text
+        && rest
+            .chars()
+            .any(|character| character.is_ascii_digit() || character == '.')
+    {
+        return Err(Error::at(
+            span,
+            "width and precision on Utf8Text are not supported: Rust counts characters and Luau counts bytes",
+        ));
+    }
     let mut format = String::from("%");
     if plus {
         format.push('+');
@@ -397,7 +421,8 @@ fn format_specifier(
     }
     format.push_str(rest);
     let conversion = match ty.base {
-        Base::Str | Base::Path => 's',
+        Base::Str | Base::Text | Base::Path => 's',
+        Base::Bytes => return Err(unsupported()),
         Base::Int => 'd',
         Base::Float => {
             if rest.contains('.') {
@@ -413,7 +438,7 @@ fn format_specifier(
     };
     format.push(conversion);
     let value = match ty.base {
-        Base::Str | Base::Path | Base::Int | Base::Float => value,
+        Base::Str | Base::Text | Base::Path | Base::Int | Base::Float => value,
         _ => format!("tostring({value})"),
     };
     Ok(format!("string.format({}, {value})", quote(&format)))
@@ -468,12 +493,16 @@ impl Parse for MatchesArgs {
 
 pub(crate) struct FormatArgs {
     pub(crate) literal: String,
+    /// Span of the format string itself, which every diagnostic about a
+    /// specifier points at.
+    pub(crate) span: proc_macro2::Span,
     pub(crate) arguments: Vec<(Option<String>, Expr)>,
 }
 
 impl Parse for FormatArgs {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let literal: syn::LitStr = input.parse()?;
+        let span = literal.span();
         let mut arguments = Vec::new();
         while !input.is_empty() {
             let _: Token![,] = input.parse()?;
@@ -491,6 +520,7 @@ impl Parse for FormatArgs {
         }
         Ok(Self {
             literal: literal.value(),
+            span,
             arguments,
         })
     }

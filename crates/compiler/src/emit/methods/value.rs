@@ -24,6 +24,18 @@ impl<'a> Emitter<'a> {
                 call.method.span(),
                 "the entry API is only supported as entry(key).or_insert(value), entry(key).or_insert_with(f) or entry(key).and_modify(f).or_insert(value)",
             )),
+            "as_str" if ty.base == Base::Text => {
+                Ok((receiver.to_owned(), Ty::TEXT))
+            }
+            "as_str" if ty.base == Base::Bytes => {
+                self.uses_utf8_check = true;
+                Ok((
+                    format!(
+                        "(function() local __value, __error = __check_utf8({receiver}); if __error ~= nil then return nil end; return __value end)()"
+                    ),
+                    Ty::opt(Base::Text),
+                ))
+            }
             "as_str" => Ok((string_check(receiver, ty), Ty::OPT_STR)),
             "as_i64" => {
                 Ok((integer_check(receiver, ty, I64_RANGE), Ty::OPT_INT))
@@ -91,7 +103,12 @@ impl<'a> Emitter<'a> {
             }
             "len" if matches!(ty.base, Base::Value | Base::Table) => {
                 self.uses_count_keys = true;
-                Ok((format!("count_keys({receiver})"), Ty::INT))
+                Ok((
+                    format!(
+                        "(function(__value) if type(__value) == \"string\" then return #__value end return count_keys(__value) end)({receiver})"
+                    ),
+                    Ty::INT,
+                ))
             }
             "contains_key" => {
                 let (key, key_ty) = self.expr(arg(args, 0, call)?)?;
