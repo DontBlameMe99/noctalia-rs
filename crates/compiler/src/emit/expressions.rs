@@ -222,7 +222,17 @@ impl<'a> Emitter<'a> {
             Expr::Block(block) => {
                 self.push_scope();
                 self.local_statics.push(HashMap::new());
+                // Only this block's own value may supply a pending id, so an
+                // id from a nested block cannot survive into the parent.
+                self.pending_action_id = None;
                 let result = self.block_expr(&block.block);
+                // Resolve a trailing handle while its own bindings still
+                // exist. A nested block's id never describes this value.
+                self.pending_action_id =
+                    block.block.stmts.last().and_then(|stmt| match stmt {
+                        Stmt::Expr(expr, _) => self.typed_action_id(expr),
+                        _ => None,
+                    });
                 let chars = match &result {
                     Ok((text, _)) => self.is_chars(text),
                     Err(_) => false,
@@ -647,10 +657,16 @@ impl<'a> Emitter<'a> {
             return Ok(Some((format!("{{ {marker} = {value} }}"), Ty::VALUE)));
         }
         if ui_import && last == "node" && !args.is_empty() {
-            let kind = self.expr(arg(&args, 0, call)?)?.0;
+            let kind_expr = arg(&args, 0, call)?;
+            let kind = self.expr(kind_expr)?.0;
             let props = match args.get(1) {
-                Some(props) => self.expr(props)?.0,
-                None => "{}".to_owned(),
+                Some(props) => self.expr(props)?,
+                None => ("{}".to_owned(), Ty::TABLE),
+            };
+            let props = if self.strict() {
+                self.hold_props(props)
+            } else {
+                props
             };
             let children = match args.get(2) {
                 Some(children) => {
@@ -666,12 +682,13 @@ impl<'a> Emitter<'a> {
                 }
                 None => empty_array(),
             };
-            return Ok(Some((
-                format!(
-                    "{{ kind = {kind}, props = {props}, children = {children} }}"
-                ),
-                Ty::NODE,
-            )));
+            return Ok(Some(self.dynamic_ui_node(
+                kind_expr,
+                kind,
+                props,
+                children,
+                call.span(),
+            )?));
         }
         let numeric = ["f64", "f32", "i64", "u64", "usize", "i32", "u32"];
         if (name.ends_with("::max") || name.ends_with("::min"))
@@ -901,10 +918,15 @@ impl<'a> Emitter<'a> {
                 _ => {}
             }
             if segments.first().is_some_and(|name| name == "ui")
-                && let Some(kind) = segments
-                    .last()
-                    .and_then(|name| ui_constructor(&format!("ui::{name}")))
+                && let Some(kind) = segments.last().and_then(|name| {
+                    ui_constructor(&format!("ui::{name}"), self.strict())
+                })
             {
+                if self.strict() {
+                    // The host constructor builds the node. The bridge-shaped
+                    // wrapper would bypass the API 57 node table.
+                    return Ok((format!("ui.{kind}"), Ty::VALUE));
+                }
                 return Ok((
                     format!(
                         "(function(__props, __children) return {{ kind = {}, props = __props, children = __children or {{}} }} end)",

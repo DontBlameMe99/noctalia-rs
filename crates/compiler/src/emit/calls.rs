@@ -509,11 +509,28 @@ impl<'a> Emitter<'a> {
             if let Some(value) = self.std_constructor(call, &args)? {
                 return Ok(value);
             }
-            if let Some(kind) = ui_constructor(&name) {
+            if let Some(kind) = ui_constructor(&name, self.strict()) {
                 return self.ui_node(call, kind);
+            }
+            if self.is_library_props_new(&name) && args.is_empty() {
+                return self.props_new();
+            }
+            if name == "Props::new"
+                && self.program.binds_renamed_type(&self.module, "Props")
+            {
+                return Err(Error::at(
+                    call.span(),
+                    "a crate type imported as `Props` cannot be called as Props::new; use its own name",
+                ));
             }
             if let Some(value) = self.associated_call(call, &args)? {
                 return Ok(value);
+            }
+            if name == "Props::new" {
+                return Err(Error::at(
+                    call.span(),
+                    "Props::new needs `use noctalia_rs::Props` or a crate `Props` in scope; the binding could not be resolved",
+                ));
             }
             if let Some(op) = op_constructor(&name) {
                 self.op_call(call, &op)?;
@@ -849,8 +866,13 @@ impl<'a> Emitter<'a> {
     ) -> Result<(String, Ty), Error> {
         let args = call.args.iter().collect::<Vec<_>>();
         let props = match args.first() {
-            Some(expr) => self.expr(expr)?.0,
-            None => "{}".to_owned(),
+            Some(expr) => self.expr(expr)?,
+            None => ("{}".to_owned(), Ty::TABLE),
+        };
+        let props = if self.strict() {
+            self.hold_props(props)
+        } else {
+            props
         };
         let children = match args.get(1) {
             Some(expr) => {
@@ -870,18 +892,17 @@ impl<'a> Emitter<'a> {
             }
             None => "{}".to_owned(),
         };
-        Ok((
-            format!(
-                "{{ kind = {}, props = {props}, children = {children} }}",
-                quote(kind)
-            ),
-            Ty::NODE,
-        ))
+        self.ui_node_call(kind, props, children, call.span())
     }
 }
 
-pub(super) fn ui_constructor(name: &str) -> Option<&'static str> {
+pub(super) fn ui_constructor(name: &str, strict: bool) -> Option<&'static str> {
     let variant = qualified_variant(name, "ui")?;
+    if strict {
+        return strict::node_member(variant);
+    }
+    // Auto and off keep the constructors the bridge already lowered, so a
+    // crate helper that shares a node name is not captured by this table.
     match variant {
         "column" => Some("column"),
         "row" => Some("row"),
@@ -891,6 +912,25 @@ pub(super) fn ui_constructor(name: &str) -> Option<&'static str> {
         "input" => Some("input"),
         "progress" => Some("progress"),
         _ => None,
+    }
+}
+
+/// Whether a call path is the library `Props::new`.
+impl Emitter<'_> {
+    /// Whether a call path is the library `Props::new` rather than a crate
+    /// type that happens to share the name.
+    ///
+    /// A path rooted at `noctalia_rs` is always the library. A bare
+    /// `Props::new` is the library only when this crate does not define its
+    /// own `Props`.
+    pub(super) fn is_library_props_new(&self, name: &str) -> bool {
+        match name {
+            "noctalia_rs::Props::new" => true,
+            "Props::new" => {
+                self.program.binds_library_type(&self.module, "Props")
+            }
+            _ => false,
+        }
     }
 }
 

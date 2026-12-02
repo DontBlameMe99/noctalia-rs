@@ -58,6 +58,7 @@ struct Unit {
     associated: HashMap<String, HashMap<String, Expr>>,
     imports: HashMap<String, Vec<String>>,
     globs: Vec<Vec<String>>,
+    type_aliases: HashMap<String, syn::Type>,
 }
 
 impl Unit {
@@ -75,6 +76,7 @@ impl Unit {
             constants: HashMap::new(),
             associated: HashMap::new(),
             imports: HashMap::new(),
+            type_aliases: HashMap::new(),
             globs: Vec::new(),
         }
     }
@@ -82,6 +84,15 @@ impl Unit {
 
 /// Every module in the crate, keyed by path. The crate root is the `main`
 /// module when it exists, so `crate::a::b` resolves against it.
+/// Where a visible type name resolves.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum BoundType {
+    /// The plugin API crate, such as `noctalia_rs::Props`.
+    Library,
+    /// A type declared in this crate, under its declared name.
+    Crate(String),
+}
+
 pub(crate) struct Program {
     units: HashMap<String, Unit>,
     root: String,
@@ -553,6 +564,12 @@ fn collect(
             Item::Use(item_use) => {
                 collect_use(&mut unit, &item_use.tree, &mut Vec::new());
             }
+            Item::Type(item_type) => {
+                unit.type_aliases.insert(
+                    item_type.ident.to_string(),
+                    (*item_type.ty).clone(),
+                );
+            }
             Item::Mod(item_mod) => {
                 if let Some((_, inner)) = &item_mod.content {
                     let name = item_mod.ident.to_string();
@@ -888,6 +905,225 @@ impl Program {
             }
         }
         found
+    }
+
+    /// Whether `name` binds to a crate type visible from `module`.
+    ///
+    /// A name binds when this module declares the type, when a `use` in this
+    /// module names it, or when a glob import covers it. A type declared in
+    /// another module does not bind here on its own.
+    /// Whether `module` names the library type instead of a crate type.
+    pub(crate) fn binds_library_type(&self, module: &str, name: &str) -> bool {
+        matches!(
+            self.resolve_bound_type(module, name, 0),
+            Some(BoundType::Library)
+        )
+    }
+
+    /// Whether `name` is a crate import renamed from a different type.
+    ///
+    /// A renamed type cannot be resolved by its alias in the call path, so the
+    /// caller must reject it instead of guessing a constructor.
+    pub(crate) fn binds_renamed_type(&self, module: &str, name: &str) -> bool {
+        matches!(
+            self.resolve_bound_type(module, name, 0),
+            Some(BoundType::Crate(declared)) if declared != name
+        )
+    }
+
+    /// The declared name a visible type binding resolves to.
+    ///
+    /// The chain follows `use` targets, renamed re-exports, and glob imports,
+    /// so an alias, a re-export, and a direct declaration all report the type
+    /// that is finally declared.
+    fn resolve_bound_type(
+        &self,
+        module: &str,
+        name: &str,
+        depth: usize,
+    ) -> Option<BoundType> {
+        if depth > 16 {
+            return None;
+        }
+        let unit = self.units.get(module)?;
+        let declares = |unit: &Unit, name: &str| {
+            unit.structs.contains_key(name)
+                || unit.enums.contains_key(name)
+                || unit.newtypes.contains(name)
+                || unit.unit_structs.contains(name)
+                || unit.tuple_structs.contains_key(name)
+                || unit.type_aliases.contains_key(name)
+        };
+        // An alias stands for its target, so the declared name is the target's.
+        // The target may be qualified, and an alias always binds the name.
+        if let Some(target) = unit.type_aliases.get(name) {
+            let syn::Type::Path(path) = target else {
+                return Some(BoundType::Crate(name.to_owned()));
+            };
+            let segments = path
+                .path
+                .segments
+                .iter()
+                .map(|segment| segment.ident.to_string())
+                .collect::<Vec<_>>();
+            let Some((tail, owner)) = segments.split_last() else {
+                return Some(BoundType::Crate(name.to_owned()));
+            };
+            if owner.first().is_some_and(|part| part == "noctalia_rs") {
+                return Some(BoundType::Library);
+            }
+            let resolved = if owner.is_empty() {
+                self.resolve_bound_type(module, tail, depth.saturating_add(1))
+            } else {
+                self.module_key_in(module, owner, depth.saturating_add(1))
+                    .and_then(|owner| {
+                        self.resolve_bound_type(
+                            &owner,
+                            tail,
+                            depth.saturating_add(1),
+                        )
+                    })
+            };
+            return Some(
+                resolved.unwrap_or_else(|| BoundType::Crate(tail.clone())),
+            );
+        }
+        if declares(unit, name) {
+            return Some(BoundType::Crate(name.to_owned()));
+        }
+        if let Some(target) = unit.imports.get(name) {
+            if target.first().is_some_and(|part| part == "noctalia_rs") {
+                return Some(BoundType::Library);
+            }
+            let (tail, owner) = target.split_last()?;
+            let owner = if owner.is_empty() {
+                module.to_owned()
+            } else {
+                self.module_key(module, owner)?
+            };
+            return self.resolve_bound_type(
+                &owner,
+                tail,
+                depth.saturating_add(1),
+            );
+        }
+        for glob in &unit.globs {
+            if glob.len() == 1
+                && glob.first().is_some_and(|part| part == "noctalia_rs")
+            {
+                return Some(BoundType::Library);
+            }
+            let Some(owner) = self.module_key(module, glob) else {
+                continue;
+            };
+            if let Some(declared) =
+                self.resolve_bound_type(&owner, name, depth.saturating_add(1))
+            {
+                return Some(declared);
+            }
+        }
+        None
+    }
+
+    /// The declared name a visible type binding resolves to.
+    ///
+    /// The chain follows `use` targets, renamed re-exports, and glob imports,
+    /// so an alias, a re-export, and a direct declaration all report the type
+    /// that is finally declared.
+    /// The key of a module path written inside `module`.
+    ///
+    /// `crate::` roots at the crate, `self::` at this module, and `super::`
+    /// climbs one level. Every other path is already a module key.
+    fn module_key(&self, module: &str, path: &[String]) -> Option<String> {
+        self.module_key_in(module, path, 0)
+    }
+
+    fn module_key_in(
+        &self,
+        module: &str,
+        path: &[String],
+        depth: usize,
+    ) -> Option<String> {
+        if depth > 16 {
+            return None;
+        }
+        let (base, index) = match path.first()?.as_str() {
+            "crate" => (self.root.clone(), 1),
+            "self" => (module.to_owned(), 1),
+            "super" => {
+                let mut index = 0;
+                let mut base = module.to_owned();
+                while path.get(index).is_some_and(|part| part == "super") {
+                    base = self.parent(&base)?;
+                    index = index.saturating_add(1);
+                }
+                (base, index)
+            }
+            _ => (module.to_owned(), 0),
+        };
+        self.resolve_module(&base, &path[index..], depth)
+    }
+
+    /// Walks module path segments, resolving a module alias at any position.
+    ///
+    /// A segment is an alias when no module of that name exists but the
+    /// current module imports it (`use crate::x as alias`). An unresolvable
+    /// path yields `None` so callers fail closed.
+    fn resolve_module(
+        &self,
+        base: &str,
+        segments: &[String],
+        depth: usize,
+    ) -> Option<String> {
+        if depth > 16 {
+            return None;
+        }
+        let Some((first, rest)) = segments.split_first() else {
+            return Some(base.to_owned());
+        };
+        let candidate = self.child(base, first);
+        if self.units.contains_key(&candidate) {
+            return self.resolve_module(
+                &candidate,
+                rest,
+                depth.saturating_add(1),
+            );
+        }
+        let resolved =
+            self.find_module_alias(base, first, depth.saturating_add(1))?;
+        self.resolve_module(&resolved, rest, depth.saturating_add(1))
+    }
+
+    /// The import target behind a module alias, following glob re-exports.
+    ///
+    /// The chain is depth-limited so a cycle of glob imports cannot loop.
+    fn find_module_alias(
+        &self,
+        module: &str,
+        name: &str,
+        depth: usize,
+    ) -> Option<String> {
+        if depth > 16 {
+            return None;
+        }
+        let unit = self.units.get(module)?;
+        if let Some(target) = unit.imports.get(name) {
+            // The target is relative to the module that declares the alias.
+            return self.module_key_in(module, target, depth.saturating_add(1));
+        }
+        for glob in &unit.globs {
+            let Some(owner) =
+                self.module_key_in(module, glob, depth.saturating_add(1))
+            else {
+                continue;
+            };
+            if let Some(target) =
+                self.find_module_alias(&owner, name, depth.saturating_add(1))
+            {
+                return Some(target);
+            }
+        }
+        None
     }
 
     /// Whether a type with this name is declared in the compiled crate.
