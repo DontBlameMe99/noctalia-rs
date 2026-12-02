@@ -64,11 +64,11 @@ impl<'a> Emitter<'a> {
                     let value = call.args.first().ok_or_else(|| {
                         Error::at(call.span(), "Ok() needs a value")
                     })?;
-                    let (text, _) = self.expr(value)?;
+                    let (text, ty) = self.expr(value)?;
                     if let Some(target) = self.tail_target.clone() {
                         self.line(&format!("{target} = {text}"));
                     } else {
-                        self.line(&format!("return {text}"));
+                        self.line(&self.pair_return(&text, ty));
                     }
                     Ok(())
                 } else {
@@ -328,6 +328,12 @@ impl<'a> Emitter<'a> {
         self.value_needed = saved_value;
         let lua = self.bind_name(&name);
         let (text, mut ty) = result?;
+        if ty.result && matches!(ty.base, Base::Ops) {
+            return Err(Error::at(
+                init.expr.span(),
+                "a `Result<Vec<Op>>` helper keeps its error in a second value, which a binding cannot hold; call it with `?` instead",
+            ));
+        }
         if self.strict()
             && hint.is_some_and(|hint| type_hint(hint).optional)
             && !ty.absent
@@ -518,10 +524,17 @@ impl<'a> Emitter<'a> {
             Expr::Match(item) => self.match_stmt(item, false),
             Expr::ForLoop(item) => self.for_stmt(item),
             Expr::While(item) => {
+                let staged = self.staged();
                 let condition = match strip_reference(&item.cond) {
                     Expr::Let(condition) => self.let_condition(condition)?,
                     other => self.expr(other)?.0,
                 };
+                if self.staged() != staged {
+                    return Err(Error::at(
+                        item.cond.span(),
+                        "a helper call in a loop condition would be evaluated once for the whole loop; bind its arguments to locals before the loop",
+                    ));
+                }
                 self.line(&format!("while {condition} do"));
                 self.indent = self.indent.saturating_add(1);
                 self.statement_block(&item.body)?;
@@ -608,10 +621,17 @@ impl<'a> Emitter<'a> {
 
     pub(super) fn ret(&mut self, expr: Option<&Expr>) -> Result<(), Error> {
         let Some(expr) = expr else {
+            let bare = if self.helper_pair {
+                "return nil, nil"
+            } else if self.helper_result {
+                "return nil"
+            } else {
+                "return"
+            };
             if let Some(target) = self.tail_target.clone() {
                 self.line(&format!("{target} = nil"));
             } else {
-                self.line("return");
+                self.line(bare);
             }
             return Ok(());
         };
@@ -624,7 +644,11 @@ impl<'a> Emitter<'a> {
                     self.expr(call.args.first().ok_or_else(|| {
                         Error::at(call.span(), "Err() needs a value")
                     })?)?;
-                self.line(&format!("error({text})"));
+                if self.helper_result {
+                    self.line(&format!("return nil, {text}"));
+                } else {
+                    self.line(&format!("error({text})"));
+                }
                 return Ok(());
             }
         }
@@ -637,18 +661,28 @@ impl<'a> Emitter<'a> {
                     self.op_expr(item)?;
                 }
                 if self.tail_target.is_none() {
-                    self.line("return");
+                    self.helper_return();
                 }
                 return Ok(());
             }
         }
-        let (text, _) = self.expr(expr)?;
+        let (text, ty) = self.expr(expr)?;
         if let Some(target) = self.tail_target.clone() {
             self.line(&format!("{target} = {text}"));
         } else {
-            self.line(&format!("return {text}"));
+            self.line(&self.pair_return(&text, ty));
         }
         Ok(())
+    }
+
+    /// A `Result<T>` helper returns two values. Forwarding an expression that
+    /// already yields the pair must not append a second `nil`.
+    pub(super) fn pair_return(&self, text: &str, ty: Ty) -> String {
+        if self.helper_pair && !ty.result {
+            format!("return {text}, nil")
+        } else {
+            format!("return {text}")
+        }
     }
 
     pub(super) fn ok(
@@ -664,6 +698,13 @@ impl<'a> Emitter<'a> {
     ) -> Result<(), Error> {
         self.ok_impl(args, false)
     }
+    pub(super) fn helper_return(&mut self) {
+        if self.helper_pair {
+            self.line("return nil");
+        } else {
+            self.line("return");
+        }
+    }
 
     fn ok_impl(
         &mut self,
@@ -675,7 +716,16 @@ impl<'a> Emitter<'a> {
         })?;
         if matches!(value, Expr::Tuple(tuple) if tuple.elems.is_empty()) {
             if emit_return {
-                self.line("return");
+                self.helper_return();
+            }
+            return Ok(());
+        }
+        if self.value_helper || self.helper_pair {
+            let (text, ty) = self.expr(value)?;
+            if let Some(target) = self.tail_target.clone() {
+                self.line(&format!("{target} = {text}"));
+            } else {
+                self.line(&self.pair_return(&text, ty));
             }
             return Ok(());
         }
@@ -683,22 +733,17 @@ impl<'a> Emitter<'a> {
             && let Some(helper) = self.helper(call)
             && matches!(return_kind(&helper.function)?, Returns::VecOps)
         {
-            let check = self.check_inline(
-                &helper,
-                Inline::Ops,
-                Returns::VecOps,
-                &call.span(),
-            )?;
-            let bindings = self.bindings(&helper, call)?;
-            self.inline(
-                &helper,
-                bindings,
-                Inline::Ops,
-                Returns::VecOps,
-                check,
-            )?;
+            if self.local_invoke(&helper, call, Inline::Ops)?.is_none() {
+                let bindings = self.bindings(&helper, call)?;
+                self.inline_resolved(
+                    helper,
+                    Inline::Ops,
+                    call.span(),
+                    bindings,
+                )?;
+            }
             if emit_return {
-                self.line("return");
+                self.helper_return();
             }
             return Ok(());
         }
@@ -706,7 +751,7 @@ impl<'a> Emitter<'a> {
             && is_vec_new(call)
         {
             if emit_return {
-                self.line("return");
+                self.helper_return();
             }
             return Ok(());
         }
@@ -717,7 +762,7 @@ impl<'a> Emitter<'a> {
                 self.op_expr(&item)?;
             }
             if emit_return {
-                self.line("return");
+                self.helper_return();
             }
             return Ok(());
         }
@@ -728,7 +773,7 @@ impl<'a> Emitter<'a> {
                 .is_some_and(|ty| matches!(ty.base, Base::Ops | Base::List))
         {
             if emit_return {
-                self.line("return");
+                self.helper_return();
             }
             return Ok(());
         }

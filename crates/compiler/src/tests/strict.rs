@@ -936,7 +936,7 @@ fn handler(ctx: &Context) -> Result<Vec<Op>> {
 }
 
 #[test]
-fn strict_reuses_an_inlined_acceptance_result() {
+fn strict_calls_a_local_helper_for_acceptance_result() {
     let handler = r#"
 fn start(ctx: &Context) -> bool {
     ctx.run_stream_start(json!(["tail", "-f"]), "stream")
@@ -954,8 +954,15 @@ fn handler(ctx: &Context) -> Result<Vec<Op>> {
 }
 "#;
     let output = compile_strict(handler, &[]).expect("compile");
-    assert!(output.contains("local streaming = __t"), "{output}");
-    assert!(!output.contains("local streaming = \n"), "{output}");
+    assert!(
+        output.contains("local streaming = __noctalia_helper_"),
+        "{output}"
+    );
+    assert!(
+        output.contains("__noctalia_helper_")
+            && output.contains(" = function(__arg0)"),
+        "{output}"
+    );
     assert!(output.contains("= noctalia.runStream("), "{output}");
 }
 
@@ -1901,4 +1908,647 @@ fn handler(_ctx: &Context) -> Result<Vec<Op>> {
 "#;
     let output = compile_strict(handler, &[]).expect("compile");
     assert!(output.contains("pairs("), "{output}");
+}
+
+#[test]
+fn strict_emits_recursive_helpers_as_local_functions() {
+    let handler = r#"
+fn count(n: i64) -> i64 {
+    if n <= 0 { 0 } else { count(n - 1) + 1 }
+}
+
+fn handler(ctx: &Context) -> Result<Vec<Op>> {
+    let value = count(12);
+    Ok(vec![Op::log(value.to_string())])
+}
+"#;
+    let output =
+        compile_strict(handler, &[]).expect("recursive helper compiles");
+    assert!(
+        output.contains("__noctalia_helper_main__count")
+            && output.contains(" = function(__arg0)"),
+        "{output}"
+    );
+    assert!(!output.contains("recursive helper"), "{output}");
+}
+
+#[test]
+fn strict_emits_mutually_recursive_helpers_with_forward_declarations() {
+    let handler = r#"
+fn even(n: i64) -> bool {
+    if n == 0 { true } else { odd(n - 1) }
+}
+fn odd(n: i64) -> bool {
+    if n == 0 { false } else { even(n - 1) }
+}
+
+fn handler(ctx: &Context) -> Result<Vec<Op>> {
+    let value = even(10);
+    Ok(vec![Op::log(value.to_string())])
+}
+"#;
+    let output =
+        compile_strict(handler, &[]).expect("mutual recursion compiles");
+    assert!(
+        output.contains("local __noctalia_helper_main__even"),
+        "{output}"
+    );
+    assert!(
+        output.contains("local __noctalia_helper_main__odd"),
+        "{output}"
+    );
+    assert!(
+        output.matches(" = function(__arg0)").count() >= 2,
+        "{output}"
+    );
+}
+
+#[test]
+fn strict_helpers_ignore_inline_depth_and_call_limits() {
+    let mut handler = String::new();
+    for index in 0..12 {
+        handler.push_str(&format!(
+            "fn h{index}(ctx: &Context) -> i64 {{ h{}(ctx) }}\n",
+            index + 1
+        ));
+    }
+    handler.push_str("fn h12(_ctx: &Context) -> i64 { 1 }\n");
+    handler.push_str(
+        "fn handler(ctx: &Context) -> Result<Vec<Op>> {\n    let value = h0(ctx);\n",
+    );
+    // Luau allows 200 locals per function, so stay under that ceiling.
+    for _ in 0..120 {
+        handler.push_str("    let _ = h12(ctx);\n");
+    }
+    handler.push_str("    Ok(vec![Op::log(value.to_string())])\n}\n");
+    let output =
+        compile_strict(&handler, &[]).expect("deep helper chain compiles");
+    assert!(!output.contains("depth limit"), "{output}");
+    assert!(!output.contains("calls per body"), "{output}");
+}
+
+#[test]
+fn strict_vec_ops_helper_works_in_expression_position() {
+    let handler = r#"
+fn build(ctx: &Context) -> Vec<Op> {
+    let mut ops = Vec::new();
+    ops.push(Op::log(ctx.event.as_str()));
+    ops
+}
+
+fn handler(ctx: &Context) -> Result<Vec<Op>> {
+    let ops = build(ctx);
+    Ok(ops)
+}
+"#;
+    let output = compile_strict(handler, &[]).expect("Vec<Op> helper compiles");
+    assert!(
+        output.contains("local ops = __noctalia_helper_main__build_"),
+        "{output}"
+    );
+    assert!(output.contains("noctalia.log(event)"), "{output}");
+}
+
+#[test]
+fn strict_result_vec_ops_helper_works_in_expression_position() {
+    let handler = r#"
+fn build(ctx: &Context) -> Result<Vec<Op>> {
+    Ok(vec![Op::log(ctx.event.as_str())])
+}
+
+fn handler(ctx: &Context) -> Result<Vec<Op>> {
+    let ops = build(ctx)?;
+    Ok(ops)
+}
+"#;
+    let output =
+        compile_strict(handler, &[]).expect("Result<Vec<Op>> helper compiles");
+    assert!(output.contains("local __t"), "{output}");
+    assert!(
+        output.contains("__noctalia_helper_main__build_"),
+        "{output}"
+    );
+    assert!(output.contains("noctalia.log(event)"), "{output}");
+}
+
+#[test]
+fn strict_result_value_helper_uses_a_two_value_return() {
+    let handler = r#"
+fn value(ctx: &Context) -> Result<i64> {
+    Ok(ctx.now_ms)
+}
+
+fn handler(ctx: &Context) -> Result<Vec<Op>> {
+    let now = value(ctx)?;
+    Ok(vec![Op::log(now.to_string())])
+}
+"#;
+    let output = compile_strict(handler, &[]).expect("Result helper compiles");
+    assert!(output.contains(", nil"), "{output}");
+    assert!(output.contains("return noctalia.nowMs(), nil"), "{output}");
+}
+
+#[test]
+fn strict_helper_reference_is_a_lua_function() {
+    let handler = r#"
+fn label() -> String { "label".to_owned() }
+
+fn handler(ctx: &Context) -> Result<Vec<Op>> {
+    let value = label();
+    Ok(vec![Op::log(value)])
+}
+"#;
+    let output = compile_strict(handler, &[]).expect("helper compiles");
+    assert!(
+        output.contains("local value = __noctalia_helper_main__label_"),
+        "{output}"
+    );
+}
+
+#[test]
+fn strict_helper_bodies_share_the_outer_state_table() {
+    let handler = r#"
+fn state_count(ctx: &Context) -> i64 {
+    ctx.state_value::<i64>("count").unwrap_or(0)
+}
+
+fn handler(ctx: &Context) -> Result<Vec<Op>> {
+    let value = state_count(ctx);
+    Ok(vec![Op::log(value.to_string())])
+}
+"#;
+    let output = compile_strict(handler, &[]).expect("state helper compiles");
+    let body_render = output
+        .split("local function body_render()")
+        .nth(1)
+        .expect("render body")
+        .split("\nend\n\nlocal function")
+        .next()
+        .expect("body end");
+    assert_eq!(
+        body_render.matches("local plugin_state =").count(),
+        1,
+        "{body_render}"
+    );
+    assert!(body_render.contains("plugin_state["), "{body_render}");
+}
+
+#[test]
+fn strict_nested_result_ops_helper_propagates_its_error() {
+    let handler = r#"
+fn inner(_ctx: &Context) -> Result<Vec<Op>> {
+    return Err("boom".to_owned());
+}
+
+fn outer(ctx: &Context) -> Result<Vec<Op>> {
+    inner(ctx)
+}
+
+fn handler(ctx: &Context) -> Result<Vec<Op>> {
+    let ops = outer(ctx)?;
+    let _ = ops;
+    Ok(vec![Op::log("done")])
+}
+"#;
+    let output = compile_strict(handler, &[]).expect("nested helper compiles");
+    assert!(output.contains("__noctalia_helper_main__outer"), "{output}");
+    let outer = output
+        .split("\n  __noctalia_helper_main__outer_")
+        .nth(1)
+        .expect("outer definition")
+        .split("\n  end")
+        .next()
+        .expect("outer body");
+    assert!(outer.contains("return nil, "), "{outer}");
+    assert!(!outer.contains("error(tostring("), "{outer}");
+}
+
+#[test]
+fn strict_recursive_helper_used_as_a_callback_value_is_local() {
+    let handler = r#"
+fn count(n: i64) -> i64 {
+    if n <= 0 { 0 } else { count(n - 1) + 1 }
+}
+
+fn handler(ctx: &Context) -> Result<Vec<Op>> {
+    let value = Some(4).map(count).unwrap_or_default();
+    Ok(vec![Op::log(value.to_string())])
+}
+"#;
+    let output =
+        compile_strict(handler, &[]).expect("callback helper compiles");
+    assert!(
+        output.contains("__noctalia_helper_main__count_"),
+        "{output}"
+    );
+    assert!(!output.contains("recursive helper"), "{output}");
+}
+
+#[test]
+fn strict_discovers_a_helper_used_only_inside_a_macro() {
+    let handler = r#"
+fn count(n: i64) -> i64 {
+    if n <= 0 { 0 } else { count(n - 1) + 1 }
+}
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    Ok(vec![Op::log(count(4).to_string())])
+}
+"#;
+    let output = compile_strict(handler, &[]).expect("macro helper compiles");
+    assert!(
+        output.contains("__noctalia_helper_main__count_"),
+        "{output}"
+    );
+    assert!(!output.contains("recursive helper"), "{output}");
+}
+
+#[test]
+fn strict_discovers_a_helper_reached_through_another_helper() {
+    let handler = r#"
+fn b(n: i64) -> i64 {
+    if n <= 0 { 0 } else { b(n - 1) + 1 }
+}
+fn a() -> i64 { b(3) }
+fn z() -> i64 { a() }
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    Ok(vec![Op::log(z().to_string())])
+}
+"#;
+    let output =
+        compile_strict(handler, &[]).expect("transitive helper compiles");
+    assert!(output.contains("__noctalia_helper_main__b_"), "{output}");
+    assert!(output.contains("__noctalia_helper_main__a_"), "{output}");
+    assert!(!output.contains("recursive helper"), "{output}");
+}
+
+#[test]
+fn strict_ignores_a_local_binding_named_like_a_helper() {
+    let handler = r#"
+fn label() -> i64 { std::process::id() as i64 }
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let label = 7;
+    Ok(vec![Op::log(label.to_string())])
+}
+"#;
+    let output = compile_strict(handler, &[])
+        .expect("shadowed helper is not discovered");
+    assert!(
+        !output.contains("__noctalia_helper_main__label"),
+        "{output}"
+    );
+}
+
+#[test]
+fn strict_reserves_synthetic_helper_parameter_names() {
+    let handler = r#"
+fn diff(__arg1: i64, right: i64) -> i64 { __arg1 - right }
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    Ok(vec![Op::log(diff(9, 4).to_string())])
+}
+"#;
+    let output =
+        compile_strict(handler, &[]).expect("colliding parameter compiles");
+    assert!(output.contains("local __arg1_1 = __arg0"), "{output}");
+}
+
+#[test]
+fn strict_returns_a_value_from_an_explicit_ok() {
+    let handler = r#"
+fn value(ctx: &Context) -> Result<i64> {
+    return Ok(ctx.now_ms);
+}
+
+fn handler(ctx: &Context) -> Result<Vec<Op>> {
+    let now = value(ctx)?;
+    Ok(vec![Op::log(now.to_string())])
+}
+"#;
+    let output = compile_strict(handler, &[]).expect("explicit Ok compiles");
+    assert!(output.contains("return noctalia.nowMs(), nil"), "{output}");
+}
+
+#[test]
+fn strict_forwards_a_result_pair_from_an_explicit_return() {
+    let handler = r#"
+fn inner(_ctx: &Context) -> Result<i64> { return Ok(1); }
+
+fn outer(ctx: &Context) -> Result<i64> {
+    return inner(ctx);
+}
+
+fn handler(ctx: &Context) -> Result<Vec<Op>> {
+    let value = outer(ctx)?;
+    Ok(vec![Op::log(value.to_string())])
+}
+"#;
+    let output = compile_strict(handler, &[]).expect("pair forward compiles");
+    let outer = output
+        .split("\n  __noctalia_helper_main__outer_")
+        .nth(1)
+        .expect("outer definition")
+        .split("\n  end")
+        .next()
+        .expect("outer body");
+    assert!(
+        outer.contains("return __noctalia_helper_main__inner_"),
+        "{outer}"
+    );
+    assert!(!outer.contains("), nil"), "{outer}");
+}
+
+#[test]
+fn strict_rejects_a_question_mark_inside_a_value_match_in_a_helper() {
+    let handler = r#"
+fn text(ctx: &Context) -> Result<String> {
+    let value = match true {
+        true => ctx.read_file("missing")?,
+        false => "fallback".to_owned(),
+    };
+    Ok(value)
+}
+
+fn handler(ctx: &Context) -> Result<Vec<Op>> {
+    let value = text(ctx)?;
+    Ok(vec![Op::log(value)])
+}
+"#;
+    let error =
+        compile_strict(handler, &[]).expect_err("question mark in value match");
+    assert!(error.contains("widget.rs:"), "{error}");
+    assert!(error.contains("used as a value"), "{error}");
+}
+
+#[test]
+fn strict_rejects_a_null_helper_result_in_a_container() {
+    let handler = r#"
+fn null_value() -> Value { Value::Null }
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let values = vec![null_value()];
+    Ok(vec![Op::log(serde_json::to_string(&values)?)])
+}
+"#;
+    let error = compile_strict(handler, &[]).expect_err("null slot");
+    assert!(error.contains("json null"), "{error}");
+}
+
+#[test]
+fn strict_keeps_a_proven_non_null_helper_result_in_a_container() {
+    let handler = r#"
+fn object() -> Value { json!({ "ok": true }) }
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let values = vec![object()];
+    Ok(vec![Op::log(serde_json::to_string(&values)?)])
+}
+"#;
+    let output = compile_strict(handler, &[]).expect("non-null helper slot");
+    assert!(
+        output.contains("__noctalia_helper_main__object_"),
+        "{output}"
+    );
+}
+
+#[test]
+fn strict_lowers_helper_arguments_in_source_order() {
+    let handler = r#"
+fn tag(_ctx: &Context) -> i64 { 1 }
+fn count(n: i64) -> i64 { n }
+
+fn handler(ctx: &Context) -> Result<Vec<Op>> {
+    Ok(vec![Op::log(format!("{}", pair(tag(ctx), count(2))))])
+}
+
+fn pair(first: i64, second: i64) -> i64 { first + second }
+"#;
+    let output =
+        compile_strict(handler, &[]).expect("ordered arguments compile");
+    let body = output
+        .split("local function body_render()")
+        .nth(1)
+        .expect("render body");
+    let tag = body
+        .find("local __t1 = __noctalia_helper_main__tag_")
+        .expect("tag call");
+    let count = body
+        .find("local __t3 = __noctalia_helper_main__count_")
+        .expect("count call");
+    assert!(tag < count, "{body}");
+}
+
+#[test]
+fn strict_discovers_a_helper_called_only_in_a_match_guard() {
+    let handler = r#"
+fn count(n: i64) -> i64 {
+    if n <= 0 { 0 } else { count(n - 1) + 1 }
+}
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let value = match 4 {
+        n if count(n) == 4 => "yes",
+        _ => "no",
+    };
+    Ok(vec![Op::log(value)])
+}
+"#;
+    let output = compile_strict(handler, &[]).expect("guard helper compiles");
+    assert!(
+        output.contains("__noctalia_helper_main__count_"),
+        "{output}"
+    );
+    assert!(!output.contains("recursive helper"), "{output}");
+}
+
+#[test]
+fn strict_discovers_a_recursive_helper_reached_through_an_inline_wrapper() {
+    let handler = r#"
+fn count(n: i64) -> i64 {
+    if n <= 0 { 0 } else { count(n - 1) + 1 }
+}
+
+fn wrapper(n: &mut i64) { *n = count(*n); }
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let mut n = 3;
+    wrapper(&mut n);
+    Ok(vec![Op::log(n.to_string())])
+}
+"#;
+    let output = compile_strict(handler, &[]).expect("wrapper helper compiles");
+    assert!(
+        output.contains("__noctalia_helper_main__count_"),
+        "{output}"
+    );
+    assert!(!output.contains("recursive helper"), "{output}");
+}
+
+#[test]
+fn strict_rejects_a_helper_call_in_a_loop_condition() {
+    let handler = r#"
+fn below(n: i64) -> bool { n < 2 }
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let mut n = 0;
+    while below(n) {
+        n += 1;
+    }
+    Ok(vec![Op::log(n.to_string())])
+}
+"#;
+    let error =
+        compile_strict(handler, &[]).expect_err("loop condition helper");
+    assert!(error.contains("widget.rs:"), "{error}");
+    assert!(error.contains("loop condition"), "{error}");
+}
+
+#[test]
+fn strict_rejects_storing_a_result_ops_helper_without_question_mark() {
+    let handler = r#"
+fn build(_ctx: &Context) -> Result<Vec<Op>> {
+    Ok(vec![Op::log("built")])
+}
+
+fn handler(ctx: &Context) -> Result<Vec<Op>> {
+    let pending = build(ctx);
+    let _ops = pending?;
+    Ok(vec![Op::log("done")])
+}
+"#;
+    let error = compile_strict(handler, &[]).expect_err("stored ops pair");
+    assert!(error.contains("widget.rs:"), "{error}");
+    assert!(error.contains("`?`"), "{error}");
+}
+
+#[test]
+fn strict_rejects_a_question_mark_in_a_value_match_scrutinee() {
+    let handler = r#"
+fn read(_ctx: &Context) -> Result<i64> { return Ok(1); }
+
+fn value(ctx: &Context) -> Result<i64> {
+    let n = match read(ctx)? {
+        _ => 7,
+    };
+    Ok(n)
+}
+
+fn handler(ctx: &Context) -> Result<Vec<Op>> {
+    let value = value(ctx)?;
+    Ok(vec![Op::log(value.to_string())])
+}
+"#;
+    let error = compile_strict(handler, &[]).expect_err("scrutinee escape");
+    assert!(error.contains("widget.rs:"), "{error}");
+    assert!(error.contains("used as a value"), "{error}");
+}
+
+#[test]
+fn strict_rejects_a_question_mark_in_a_value_match_receiver() {
+    let handler = r#"
+fn value(ctx: &Context) -> Result<String> {
+    let text = match true {
+        true => ctx.read_file("missing")?.trim().to_owned(),
+        false => String::new(),
+    };
+    Ok(text)
+}
+
+fn handler(ctx: &Context) -> Result<Vec<Op>> {
+    let value = value(ctx)?;
+    Ok(vec![Op::log(value)])
+}
+"#;
+    let error = compile_strict(handler, &[]).expect_err("receiver escape");
+    assert!(error.contains("widget.rs:"), "{error}");
+    assert!(error.contains("used as a value"), "{error}");
+}
+
+#[test]
+fn strict_rejects_a_null_helper_as_an_option_callback() {
+    let handler = r#"
+fn to_null(_value: i64) -> Value { Value::Null }
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    let value = Some(4).map(to_null).unwrap_or_else(|| json!("fallback"));
+    Ok(vec![Op::log(serde_json::to_string(&value)?)])
+}
+"#;
+    let error = compile_strict(handler, &[]).expect_err("null callback");
+    assert!(error.contains("widget.rs:"), "{error}");
+    assert!(error.contains("json null"), "{error}");
+}
+
+#[test]
+fn strict_rejects_a_question_mark_in_a_value_match_macro_argument() {
+    let handler = r#"
+fn read(_ctx: &Context) -> Result<String> { return Ok(String::new()); }
+
+fn value(ctx: &Context) -> Result<String> {
+    let text = match true {
+        true => format!("{}", read(ctx)?),
+        false => String::new(),
+    };
+    Ok(text)
+}
+
+fn handler(ctx: &Context) -> Result<Vec<Op>> {
+    let value = value(ctx)?;
+    Ok(vec![Op::log(value)])
+}
+"#;
+    let error = compile_strict(handler, &[]).expect_err("macro escape");
+    assert!(error.contains("widget.rs:"), "{error}");
+    assert!(error.contains("used as a value"), "{error}");
+}
+
+#[test]
+fn strict_rejects_a_question_mark_in_a_value_match_for_range() {
+    let handler = r#"
+fn bound(_ctx: &Context) -> Result<i64> { return Ok(2); }
+
+fn value(ctx: &Context) -> Result<i64> {
+    let value = match true {
+        true => {
+            let mut total = 0;
+            for index in 0..bound(ctx)? {
+                total += index;
+            }
+            total
+        }
+        false => 0,
+    };
+    Ok(value)
+}
+
+fn handler(ctx: &Context) -> Result<Vec<Op>> {
+    let value = value(ctx)?;
+    Ok(vec![Op::log(value.to_string())])
+}
+"#;
+    let error = compile_strict(handler, &[]).expect_err("range escape");
+    assert!(error.contains("widget.rs:"), "{error}");
+    assert!(error.contains("used as a value"), "{error}");
+}
+
+#[test]
+fn strict_rejects_a_return_inside_a_value_helper_match() {
+    let handler = r#"
+fn choose(flag: bool) -> i64 {
+    1 + (match flag {
+        true => return 7,
+        false => 0,
+    })
+}
+
+fn handler(_ctx: &Context) -> Result<Vec<Op>> {
+    Ok(vec![Op::log(choose(true).to_string())])
+}
+"#;
+    let error =
+        compile_strict(handler, &[]).expect_err("return in value match");
+    assert!(error.contains("widget.rs:"), "{error}");
+    assert!(error.contains("used as a value"), "{error}");
 }

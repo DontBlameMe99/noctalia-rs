@@ -34,6 +34,7 @@ mod constants;
 mod expressions;
 mod handles;
 mod inline;
+mod local;
 mod macros;
 mod methods;
 mod native;
@@ -45,8 +46,9 @@ mod types;
 
 #[allow(unused_imports)]
 use {
-    batch::*, calls::*, config::*, expressions::*, inline::*, macros::*,
-    methods::*, native::*, ops::*, state::*, statements::*, types::*,
+    batch::*, calls::*, config::*, expressions::*, inline::*, local::*,
+    macros::*, methods::*, native::*, ops::*, state::*, statements::*,
+    types::*,
 };
 
 pub(crate) use handles::runtime as handles_runtime;
@@ -88,6 +90,11 @@ impl<'a> Emitter<'a> {
             home: module.to_owned(),
             inline_stack: Vec::new(),
             inline_budget: MAX_INLINE_CALLS,
+            local_helpers: BTreeMap::new(),
+            helper_null: BTreeSet::new(),
+            local_defs: String::new(),
+            helper_result: false,
+            helper_pair: false,
             statics: BTreeMap::new(),
             local_statics: Vec::new(),
             classes: HashMap::new(),
@@ -134,6 +141,7 @@ impl<'a> Emitter<'a> {
             uses_native: false,
             uses_native_context: false,
             deferred: 0,
+            staged_args: 0,
             strict,
             values: HashMap::new(),
             actions: BTreeSet::new(),
@@ -265,6 +273,7 @@ impl<'a> Emitter<'a> {
                 "  end\n",
             ));
         }
+        source.push_str(&self.local_defs);
         source.push_str(&self.out);
         Body {
             source,
@@ -437,8 +446,28 @@ impl<'a> Emitter<'a> {
     }
 
     pub(super) fn temp(&mut self) -> String {
-        self.temp = self.temp.saturating_add(1);
-        format!("__t{}", self.temp)
+        loop {
+            self.temp = self.temp.saturating_add(1);
+            let candidate = format!("__t{}", self.temp);
+            if !self.declared(&candidate) {
+                return candidate;
+            }
+        }
+    }
+
+    /// Whether a source binding already owns this name in an open scope.
+    fn declared(&self, name: &str) -> bool {
+        self.scopes.iter().any(|scope| scope.contains_key(name))
+            || self
+                .kw_scopes
+                .iter()
+                .any(|scope| scope.values().any(|value| value == name))
+    }
+
+    /// Number of helper arguments materialized so far, so a loop condition can
+    /// tell that staging would hoist an evaluation out of the loop.
+    pub(super) fn staged(&self) -> usize {
+        self.staged_args
     }
 }
 
@@ -572,6 +601,11 @@ pub(crate) struct Emitter<'a> {
     home: String,
     inline_stack: Vec<String>,
     inline_budget: usize,
+    local_helpers: BTreeMap<String, String>,
+    helper_null: BTreeSet<String>,
+    local_defs: String,
+    helper_result: bool,
+    helper_pair: bool,
     statics: BTreeMap<String, StaticDef>,
     local_statics: LocalStatics,
     classes: HashMap<String, String>,
@@ -618,6 +652,7 @@ pub(crate) struct Emitter<'a> {
     uses_native: bool,
     uses_native_context: bool,
     deferred: usize,
+    staged_args: usize,
     strict: Option<StrictOptions<'a>>,
     values: HashMap<String, String>,
     actions: BTreeSet<String>,

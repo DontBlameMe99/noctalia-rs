@@ -257,6 +257,16 @@ impl<'a> Emitter<'a> {
             }
             Expr::Closure(item) => self.closure(item),
             Expr::Match(item) => {
+                if self.helper_result || self.helper_pair || self.value_helper {
+                    let mut escape = Escape::default();
+                    escape.match_value(item);
+                    if let Some(span) = escape.span {
+                        return Err(Error::at(
+                            span,
+                            "a `?` or `return` inside a match used as a value cannot leave the generated Luau function; bind the match to a local statement instead",
+                        ));
+                    }
+                }
                 let saved_out = std::mem::take(&mut self.out);
                 let saved_indent = self.indent;
                 let saved_target = self.tail_target.clone();
@@ -1433,13 +1443,26 @@ impl<'a> Emitter<'a> {
         if ty.result {
             let error = self.temp();
             self.line(&format!("local {name}, {error} = {text}"));
-            self.line(&format!(
-                "if {error} ~= nil then error(tostring({error})) end"
-            ));
+            if self.helper_result {
+                self.line(&format!(
+                    "if {error} ~= nil then return nil, {error} end"
+                ));
+            } else {
+                self.line(&format!(
+                    "if {error} ~= nil then error(tostring({error})) end"
+                ));
+            }
         } else {
             self.line(&format!("local {name} = {text}"));
             if ty.optional {
-                self.line(&format!("if {name} == nil then return end"));
+                let bare = if self.helper_pair {
+                    "return nil, nil"
+                } else if self.helper_result {
+                    "return nil"
+                } else {
+                    "return"
+                };
+                self.line(&format!("if {name} == nil then {bare} end"));
             }
         }
         Ok((
@@ -1460,6 +1483,10 @@ impl<'a> Emitter<'a> {
         let saved_indent = self.indent;
         let saved_target = self.tail_target.clone();
         let saved_deferred = self.deferred;
+        let saved_result = self.helper_result;
+        let saved_pair = self.helper_pair;
+        self.helper_result = false;
+        self.helper_pair = false;
         self.deferred = self.deferred.saturating_add(1);
         self.indent = 0;
         self.tail_target = None;
@@ -1485,6 +1512,8 @@ impl<'a> Emitter<'a> {
                     self.indent = saved_indent;
                     self.tail_target = saved_target;
                     self.deferred = saved_deferred;
+                    self.helper_result = saved_result;
+                    self.helper_pair = saved_pair;
                     return Err(Error::at(
                         other.span(),
                         "closure parameters must be plain identifiers",
@@ -1507,6 +1536,8 @@ impl<'a> Emitter<'a> {
         self.indent = saved_indent;
         self.tail_target = saved_target;
         self.deferred = saved_deferred;
+        self.helper_result = saved_result;
+        self.helper_pair = saved_pair;
         result?;
         Ok((text, Ty::VALUE))
     }
@@ -2115,5 +2146,157 @@ fn pattern_binding_names(pattern: &Pat, names: &mut Vec<String>) {
             }
         }
         _ => {}
+    }
+}
+
+/// Finds a `?` or `return` that would leave the enclosing helper. A return
+/// inside a nested closure belongs to that closure, so the walk stops there.
+#[derive(Default)]
+struct Escape {
+    span: Option<proc_macro2::Span>,
+}
+
+impl Escape {
+    /// A value-position match lowers to a function, so any `?` in the
+    /// scrutinee, a guard, or an arm would leave that function instead of the
+    /// helper.
+    fn match_value(&mut self, item: &syn::ExprMatch) {
+        self.expr(&item.expr);
+        for arm in &item.arms {
+            if let Pat::Guard(guard) = &arm.pat {
+                self.expr(&guard.guard);
+            }
+            self.expr(&arm.body);
+        }
+    }
+
+    fn expr(&mut self, expr: &Expr) {
+        if self.span.is_some() {
+            return;
+        }
+        match expr {
+            Expr::Try(item) => {
+                self.span = Some(item.span());
+            }
+            Expr::Return(item) => {
+                self.span = Some(item.span());
+            }
+            Expr::Closure(_) => {}
+            Expr::Block(item) => self.block(&item.block),
+            Expr::If(item) => {
+                self.expr(&item.cond);
+                self.block(&item.then_branch);
+                if let Some((_, branch)) = &item.else_branch {
+                    self.expr(branch);
+                }
+            }
+            Expr::Match(item) => {
+                self.expr(&item.expr);
+                for arm in &item.arms {
+                    if let Pat::Guard(guard) = &arm.pat {
+                        self.expr(&guard.guard);
+                    }
+                    self.expr(&arm.body);
+                }
+            }
+            Expr::ForLoop(item) => {
+                self.expr(&item.expr);
+                self.block(&item.body);
+            }
+            Expr::Macro(item) => self.mac(item),
+            Expr::While(item) => {
+                self.expr(&item.cond);
+                self.block(&item.body);
+            }
+            Expr::Loop(item) => self.block(&item.body),
+            Expr::Paren(item) => self.expr(&item.expr),
+            Expr::Group(item) => self.expr(&item.expr),
+            Expr::Binary(item) => {
+                self.expr(&item.left);
+                self.expr(&item.right);
+            }
+            Expr::Unary(item) => self.expr(&item.expr),
+            Expr::Call(item) => {
+                self.expr(&item.func);
+                for argument in &item.args {
+                    self.expr(argument);
+                }
+            }
+            Expr::MethodCall(item) => {
+                self.expr(&item.receiver);
+                for argument in &item.args {
+                    self.expr(argument);
+                }
+            }
+            Expr::Field(item) => self.expr(&item.base),
+            Expr::Index(item) => {
+                self.expr(&item.expr);
+                self.expr(&item.index);
+            }
+            Expr::Reference(item) => self.expr(&item.expr),
+            Expr::Cast(item) => self.expr(&item.expr),
+            Expr::Range(item) => {
+                if let Some(start) = &item.start {
+                    self.expr(start);
+                }
+                if let Some(end) = &item.end {
+                    self.expr(end);
+                }
+            }
+            Expr::Repeat(item) => {
+                self.expr(&item.expr);
+                self.expr(&item.len);
+            }
+            Expr::Assign(item) => {
+                self.expr(&item.left);
+                self.expr(&item.right);
+            }
+            Expr::Let(item) => self.expr(&item.expr),
+            Expr::Struct(item) => {
+                for field in &item.fields {
+                    self.expr(&field.expr);
+                }
+                if let Some(rest) = &item.rest {
+                    self.expr(rest);
+                }
+            }
+            Expr::Tuple(item) => {
+                for element in &item.elems {
+                    self.expr(element);
+                }
+            }
+            Expr::Array(item) => {
+                for element in &item.elems {
+                    self.expr(element);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn mac(&mut self, item: &syn::ExprMacro) {
+        use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
+        let Ok(group) =
+            syn::parse2::<Expr>(TokenStream::from(TokenTree::Group(
+                Group::new(Delimiter::Parenthesis, item.mac.tokens.clone()),
+            )))
+        else {
+            return;
+        };
+        self.expr(&group);
+    }
+
+    fn block(&mut self, block: &syn::Block) {
+        for statement in &block.stmts {
+            match statement {
+                Stmt::Expr(expr, _) => self.expr(expr),
+                Stmt::Local(local) => {
+                    if let Some(init) = &local.init {
+                        self.expr(&init.expr);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 }
