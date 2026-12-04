@@ -9,6 +9,7 @@ pub mod ir;
 mod luau_ast;
 mod program;
 mod pure;
+mod report;
 pub mod strict;
 
 use std::collections::BTreeMap;
@@ -18,6 +19,7 @@ use syn::spanned::Spanned;
 use syn::{FnArg, Pat, Type};
 
 pub use error::Error;
+pub use report::BoundaryReport;
 pub use strict::StrictOptions;
 
 use emit::Emitter;
@@ -356,6 +358,8 @@ pub struct NativeFn {
 pub struct Compiled {
     pub source: String,
     pub events: Vec<String>,
+    /// Boundary metrics for the generated entry.
+    pub report: BoundaryReport,
     /// Functions that cross into the helper process.
     pub native: Vec<NativeFn>,
 }
@@ -1185,15 +1189,38 @@ fn compile_once(
             )
         );
     }
+    let helper_calls_per_event = names
+        .iter()
+        .map(|(event, name)| {
+            let calls = bodies
+                .iter()
+                .find(|slot| &slot.name == name)
+                .map_or(0, |slot| slot.body.native_calls);
+            (event.clone(), calls)
+        })
+        .collect();
+    let compiled_functions: usize = bodies
+        .iter()
+        .filter(|slot| !slot.body.is_empty)
+        .map(|slot| 1 + report::function_definitions(&slot.body.source))
+        .sum();
+    let source = if options.strict.is_some() {
+        optimize_strict_source(&out)
+    } else {
+        out
+    };
+    let boundary = report::BoundaryReport::new(
+        compiled_functions,
+        natives.len(),
+        helper_calls_per_event,
+        source.len(),
+    );
 
     Ok((
         Compiled {
-            source: if options.strict.is_some() {
-                optimize_strict_source(&out)
-            } else {
-                out
-            },
+            source,
             events: positive,
+            report: boundary,
             native: natives.values().cloned().collect(),
         },
         natives,

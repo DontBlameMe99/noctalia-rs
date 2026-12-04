@@ -8,6 +8,7 @@ use noctalia_rs_compiler as compiler;
 use toml::Value;
 
 pub mod config;
+mod report;
 pub mod strict;
 
 type BoxError = Box<dyn Error>;
@@ -64,6 +65,7 @@ struct FileContext<'a> {
     out_dir: &'a Path,
     root: &'a toml::Table,
     mode: CompileMode,
+    compiled_scripts: &'a std::collections::BTreeSet<String>,
 }
 
 struct CompileContext<'a> {
@@ -76,6 +78,9 @@ struct CompileContext<'a> {
     plugin_settings: &'a [String],
     constants: &'a mut String,
     warnings: &'a mut Vec<String>,
+    report: &'a mut report::BuildReport,
+    write_report: bool,
+    compiled_scripts: &'a mut std::collections::BTreeSet<String>,
     natives: &'a mut std::collections::BTreeMap<String, compiler::NativeFn>,
 }
 
@@ -122,6 +127,15 @@ fn watch_tree(dir: &Path) -> Result<(), BoxError> {
     Ok(())
 }
 
+/// The file staging copies for an entry script, with one `.luau` suffix.
+fn script_file(name: &str) -> String {
+    if name.to_ascii_lowercase().ends_with(".luau") {
+        name.to_owned()
+    } else {
+        format!("{name}.luau")
+    }
+}
+
 fn write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if fs::read(path).is_ok_and(|existing| existing.as_slice() == bytes) {
         return Ok(());
@@ -164,28 +178,46 @@ fn copy_if_changed(source: &Path, target: &Path) -> std::io::Result<()> {
     }
     fs::set_permissions(target, source_meta.permissions())
 }
+
 pub fn generate() -> Result<(), BoxError> {
     let manifest = Path::new("noctalia.toml");
     let out = std::env::var("OUT_DIR")?;
     println!("cargo:rerun-if-changed=noctalia.toml");
     println!("cargo:rerun-if-env-changed=NOCTALIA_RS_COMPILE");
+    println!("cargo:rerun-if-env-changed=NOCTALIA_RS_BOUNDARY_REPORT");
     watch_tree(Path::new("."))?;
     generate_to(manifest, Path::new(&out))
 }
 
 pub fn generate_to(manifest: &Path, out_dir: &Path) -> Result<(), BoxError> {
     let env_override = std::env::var("NOCTALIA_RS_COMPILE").ok();
-    let warnings = generate_with(manifest, out_dir, env_override.as_deref())?;
+    let report = std::env::var_os("NOCTALIA_RS_BOUNDARY_REPORT").is_some();
+    let warnings = generate_with_report(
+        manifest,
+        out_dir,
+        env_override.as_deref(),
+        report,
+    )?;
     for warning in warnings {
         println!("cargo:warning={warning}");
     }
     Ok(())
 }
 
+#[cfg(test)]
 fn generate_with(
     manifest: &Path,
     out_dir: &Path,
     env_override: Option<&str>,
+) -> Result<Vec<String>, BoxError> {
+    generate_with_report(manifest, out_dir, env_override, false)
+}
+
+fn generate_with_report(
+    manifest: &Path,
+    out_dir: &Path,
+    env_override: Option<&str>,
+    write_report: bool,
 ) -> Result<Vec<String>, BoxError> {
     let text = fs::read_to_string(manifest)?;
     let value: Value = toml::from_str(&text)?;
@@ -202,6 +234,11 @@ fn generate_with(
             .map_err(|error| format!("config: {error}"))?;
     }
     let mut warnings = Vec::new();
+    let mut boundary = report::BuildReport::new(match mode {
+        CompileMode::Auto => "auto",
+        CompileMode::Strict => "strict",
+        CompileMode::Off => "off",
+    });
 
     let mut generated = Generated::default();
     write_meta(&mut generated.body, root)
@@ -214,6 +251,7 @@ fn generate_with(
     let plugin_settings = setting_keys(root.get("setting"));
     let mut constants = String::new();
     let mut natives = std::collections::BTreeMap::new();
+    let mut compiled_scripts = std::collections::BTreeSet::new();
     write_entries(
         &mut generated.body,
         root,
@@ -228,6 +266,9 @@ fn generate_with(
             constants: &mut constants,
             warnings: &mut warnings,
             natives: &mut natives,
+            report: &mut boundary,
+            write_report,
+            compiled_scripts: &mut compiled_scripts,
         },
     )
     .map_err(|error| format!("entries: {error}"))?;
@@ -250,6 +291,7 @@ fn generate_with(
             out_dir,
             root,
             mode,
+            compiled_scripts: &compiled_scripts,
         };
         write_files(&mut context).map_err(|error| format!("files: {error}"))?;
     }
@@ -300,6 +342,11 @@ fn generate_with(
     let out = qualify_types(&out);
     let target = out_dir.join("generated.rs");
     write_if_changed(&target, out.as_bytes())?;
+    if write_report {
+        boundary.write(out_dir)?;
+    } else {
+        report::BuildReport::clear(out_dir)?;
+    }
     Ok(warnings)
 }
 
@@ -1064,6 +1111,18 @@ fn entry_expression(
         compile_entry(row, id, script, kind, handler_name, context)?
     {
         let _ = write!(expression, ".with_luau({constant})");
+    } else {
+        if context.write_report {
+            // The staging copy rejects a path outside the plugin tree, so the
+            // report measures only a script the build would stage.
+            let file = script_file(script.unwrap_or(id));
+            let measured = safe_relative_path(&file, "entry")
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            context
+                .report
+                .push_uncompiled(id, context.source, &measured)?;
+        }
     }
     Ok(expression)
 }
@@ -1572,7 +1631,11 @@ fn compile_entry(
         fs::create_dir_all(parent)?;
     }
     write_if_changed(&target, compiled.source.as_bytes())?;
+    context.compiled_scripts.insert(name.clone());
 
+    if context.write_report {
+        context.report.push_compiled(id, &compiled.report);
+    }
     for item in compiled.native {
         let line = format!(
             "entry {id}: native `{}` (cache {} ms): {}",
@@ -1822,11 +1885,7 @@ fn declared_luau_sources(root: &toml::Table) -> Result<Vec<String>, BoxError> {
                 .map(|value| text(value, "entry"))
                 .transpose()?
                 .unwrap_or(id);
-            let name = if name.to_ascii_lowercase().ends_with(".luau") {
-                name.to_owned()
-            } else {
-                format!("{name}.luau")
-            };
+            let name = script_file(name);
             if !sources.contains(&name) {
                 sources.push(name);
             }
@@ -1903,6 +1962,12 @@ fn write_luau_sources(
     for name in names {
         let relative = safe_relative_path(name, "luau source")?;
         let key = relative.to_string_lossy().replace('\\', "/");
+        if context.compiled_scripts.contains(&key) {
+            return Err(format!(
+                "luau_sources lists `{key}`, which a compiled entry writes; drop it or the handler"
+            )
+            .into());
+        }
         keys.push(key.clone());
         let target = context.out_dir.join("luau").join(Path::new(&key));
         if let Some(parent) = target.parent() {
@@ -2233,6 +2298,115 @@ mod tests {
         Ok((dir.join("noctalia.toml"), dir))
     }
 
+    fn boundary_report(dir: &Path) -> Result<serde_json::Value, BoxError> {
+        let path = dir.join("noctalia-boundary-report.json");
+        Ok(serde_json::from_slice(&fs::read(path)?)?)
+    }
+
+    fn first_entry(report: &serde_json::Value) -> &serde_json::Value {
+        report
+            .get("entries")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|entries| entries.first())
+            .expect("one entry")
+    }
+    #[test]
+    fn a_staged_source_cannot_replace_a_compiled_script() -> Result<(), BoxError>
+    {
+        let manifest = "id = \"me/test\"\nname = \"Test\"\nluau_sources = [\"widget.luau\"]\n\n[[widget]]\nid = \"widget\"\nentry = \"widget.luau\"\nhandler = \"handler\"\n";
+        let (manifest, dir) = compile_fixture(
+            "staged-over-compiled",
+            manifest,
+            COMPILED_HANDLER,
+        )?;
+        fs::write(dir.join("widget.luau"), "return {}\n")?;
+        let result = generate_with(&manifest, &dir, None);
+        let generated = fs::read_to_string(dir.join("luau/widget.luau")).ok();
+        fs::remove_dir_all(&dir)?;
+
+        let message = result.expect_err("overlap").to_string();
+        assert!(
+            message.contains("luau_sources lists `widget.luau`"),
+            "{message}"
+        );
+        assert!(
+            generated.is_some_and(|text| text.contains("barWidget.setText"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn boundary_report_measures_the_file_staging_copies() -> Result<(), BoxError>
+    {
+        let manifest = "id = \"me/test\"\nname = \"Test\"\ncompile = \"off\"\n\n[[widget]]\nid = \"widget.luau\"\n";
+        let (manifest, dir) =
+            compile_fixture("report-slash-script", manifest, COMPILED_HANDLER)?;
+        fs::write(dir.join("widget.luau"), "return {}\n")?;
+        generate_with_report(&manifest, &dir, None, true)?;
+        let report = boundary_report(&dir)?;
+        fs::remove_dir_all(&dir)?;
+
+        assert_eq!(
+            first_entry(&report).get("generated_bytes"),
+            Some(&serde_json::json!(10))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_build_without_reporting_removes_the_previous_report()
+    -> Result<(), BoxError> {
+        let (manifest, dir) = compile_fixture(
+            "report-cleared",
+            DISCOVERED_MANIFEST,
+            COMPILED_HANDLER,
+        )?;
+        generate_with_report(&manifest, &dir, None, true)?;
+        let written = dir.join("noctalia-boundary-report.json").exists();
+        generate_with(&manifest, &dir, None)?;
+        let cleared = dir.join("noctalia-boundary-report.json").exists();
+        fs::remove_dir_all(&dir)?;
+
+        assert!(written);
+        assert!(!cleared);
+        Ok(())
+    }
+
+    #[test]
+    fn boundary_report_measures_an_entry_without_an_override()
+    -> Result<(), BoxError> {
+        let manifest = "id = \"me/test\"\nname = \"Test\"\ncompile = \"off\"\n\n[[widget]]\nid = \"widget\"\n";
+        let (manifest, dir) = compile_fixture(
+            "report-default-script",
+            manifest,
+            COMPILED_HANDLER,
+        )?;
+        fs::write(dir.join("widget.luau"), "return {}\n")?;
+        generate_with_report(&manifest, &dir, None, true)?;
+        let report = boundary_report(&dir)?;
+        fs::remove_dir_all(&dir)?;
+
+        assert_eq!(
+            first_entry(&report).get("generated_bytes"),
+            Some(&serde_json::json!(10))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn generate_without_report_opt_in_skips_the_file() -> Result<(), BoxError> {
+        let (manifest, dir) = compile_fixture(
+            "no-report",
+            DISCOVERED_MANIFEST,
+            COMPILED_HANDLER,
+        )?;
+        generate_with(&manifest, &dir, None)?;
+        let exists = dir.join("noctalia-boundary-report.json").exists();
+        fs::remove_dir_all(&dir)?;
+        assert!(!exists);
+        Ok(())
+    }
+
     const DERIVED_CONFIG_WITHOUT_SETTING: &str = "use noctalia_rs::{Config, Context, Op, Result};\n\n#[derive(Config)]\nstruct Settings {\n    #[config(key = \"missing\", default = \"Hello\")]\n    message: String,\n}\n\nfn handler(ctx: &Context) -> Result<Vec<Op>> {\n    let settings = Settings::from_ctx(ctx);\n    Ok(vec![Op::log(settings.message)])\n}\n";
 
     #[test]
@@ -2276,9 +2450,10 @@ mod tests {
     {
         let (manifest, dir) =
             compile_fixture("auto", DISCOVERED_MANIFEST, COMPILED_HANDLER)?;
-        let warnings = generate_with(&manifest, &dir, None)?;
+        let warnings = generate_with_report(&manifest, &dir, None, true)?;
         let generated = fs::read_to_string(dir.join("generated.rs"))?;
         let script = fs::read_to_string(dir.join("luau/widget.luau"))?;
+        let report = boundary_report(&dir)?;
         fs::remove_dir_all(&dir)?;
 
         assert!(generated.contains(".with_luau(LUAU_WIDGET)"));
@@ -2286,6 +2461,20 @@ mod tests {
         assert!(warnings.is_empty());
         assert!(!generated.contains("compile ="));
         assert!(!generated.contains("luau ="));
+        assert_eq!(report.get("mode"), Some(&serde_json::json!("auto")));
+        let entry = first_entry(&report);
+        assert_eq!(entry.get("id"), Some(&serde_json::json!("widget")));
+        assert_eq!(entry.get("compiled"), Some(&serde_json::json!(true)));
+        assert!(
+            entry
+                .get("compiled_functions")
+                .and_then(serde_json::Value::as_u64)
+                .is_some_and(|value| value > 0)
+        );
+        assert_eq!(
+            entry.get("generated_bytes"),
+            Some(&serde_json::json!(script.len()))
+        );
         Ok(())
     }
 
@@ -2296,8 +2485,9 @@ mod tests {
             DISCOVERED_MANIFEST,
             UNTRANSLATABLE_HANDLER,
         )?;
-        let warnings = generate_with(&manifest, &dir, None)?;
+        let warnings = generate_with_report(&manifest, &dir, None, true)?;
         let generated = fs::read_to_string(dir.join("generated.rs"))?;
+        let report = boundary_report(&dir)?;
         fs::remove_dir_all(&dir)?;
 
         assert!(generated.contains("Entry::configured"));
@@ -2309,6 +2499,10 @@ mod tests {
             warnings[0].contains("op `Nope` is not supported"),
             "{}",
             warnings[0]
+        );
+        assert_eq!(
+            first_entry(&report).get("compiled"),
+            Some(&serde_json::json!(false))
         );
         Ok(())
     }
@@ -2385,14 +2579,20 @@ fn handler(ctx: &Context) -> Result<Vec<Op>> {
         let manifest_text = format!("compile = \"off\"\n{DISCOVERED_MANIFEST}");
         let (manifest, dir) =
             compile_fixture("off", &manifest_text, COMPILED_HANDLER)?;
-        let warnings = generate_with(&manifest, &dir, None)?;
+        let warnings = generate_with_report(&manifest, &dir, None, true)?;
         let generated = fs::read_to_string(dir.join("generated.rs"))?;
         let script = dir.join("luau/widget.luau").exists();
+        let report = boundary_report(&dir)?;
         fs::remove_dir_all(&dir)?;
 
         assert!(!generated.contains(".with_luau("));
         assert!(!script);
         assert!(warnings.is_empty());
+        assert_eq!(report.get("mode"), Some(&serde_json::json!("off")));
+        assert_eq!(
+            first_entry(&report).get("compiled"),
+            Some(&serde_json::json!(false))
+        );
         Ok(())
     }
 
@@ -2538,10 +2738,11 @@ fn handler(_ctx: &Context) -> Result<Vec<Op>> {
             DISCOVERED_MANIFEST,
             NATIVE_RESULT_SOURCE,
         )?;
-        let warnings = generate_with(&manifest, &dir, None)?;
+        let warnings = generate_with_report(&manifest, &dir, None, true)?;
         let script = fs::read_to_string(dir.join("luau/widget.luau"))?;
         let native = fs::read_to_string(dir.join("native.rs"))?;
         let generated = fs::read_to_string(dir.join("generated.rs"))?;
+        let report = boundary_report(&dir)?;
         fs::remove_dir_all(&dir)?;
 
         assert!(script.contains("__native.call("), "{script}");
@@ -2568,6 +2769,15 @@ fn handler(_ctx: &Context) -> Result<Vec<Op>> {
             ),
             "{}",
             warnings[0]
+        );
+        let entry = first_entry(&report);
+        assert_eq!(entry.get("native_functions"), Some(&serde_json::json!(1)));
+        assert_eq!(
+            entry
+                .get("helper_calls_per_event")
+                .and_then(serde_json::Value::as_object)
+                .and_then(|calls| calls.get("render")),
+            Some(&serde_json::json!(1))
         );
         Ok(())
     }
@@ -2754,6 +2964,7 @@ fn handler(ctx: &Context) -> Result<Vec<Op>> {
         assert!(!script.contains("\"other\""), "{script}");
         Ok(())
     }
+
     #[test]
     fn write_if_changed_skips_equal_bytes_and_updates_changed_bytes()
     -> Result<(), BoxError> {
