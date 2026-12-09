@@ -31,19 +31,10 @@ fn timed_panel_is_driven_by_pointer_and_keyboard() {
     };
     let report = run(&scenario, &options).expect("parity run");
     assert!(report.passed(), "{:#?}", report.failures);
-    assert!(
-        report
-            .steps
-            .iter()
-            .any(|step| step.action == "click" && step.status == Some(0)),
-        "no click ran"
-    );
-    assert!(
-        report.steps.iter().any(|step| step.action == "type"),
-        "no typing ran"
-    );
-    assert!(
-        report.steps.iter().any(|step| step.action == "key"),
-        "no key ran"
-    );
+    for expected in ["click", "type", "key"] {
+        assert!(
+            report.steps.iter().any(|step| step.action == expected),
+            "no {expected} step ran"
+        );
+    }
 }

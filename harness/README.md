@@ -112,9 +112,10 @@ protocols. The shell runs its real render and action code.
   pixels of the `HEADLESS-1` output, so they follow the output mode the
   compositor picked.
 - `type` sends one key per character to the focused widget, which reaches the
-  panel's `onChange` and `onSubmit` handlers the way a person's typing does.
+  panel's `onChange` handler the way a person's typing does.
 - `key` presses and releases one key, named as a keysym: `Return`, `Tab`,
-  `Escape`, `BackSpace`, `Left`, `space`.
+  `Escape`, `BackSpace`, `Left`, `space`. A `Return` after `type` is what
+  reaches a panel input's `onSubmit`.
 
 Nothing focuses a widget for you. Open a panel with `panel_open` first, or click
 the bar widget that opens it, and give the shell a `wait` to lay the panel out

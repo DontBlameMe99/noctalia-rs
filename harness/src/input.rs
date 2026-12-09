@@ -10,8 +10,9 @@ use std::io::Write as _;
 use std::os::fd::AsFd as _;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::thread::sleep;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use wayland_client::protocol::{wl_registry, wl_seat};
 use wayland_client::{Connection, Dispatch, QueueHandle};
@@ -414,15 +415,11 @@ fn keymap_for_keys(keys: &[String]) -> (String, Vec<u32>) {
     (keymap, codes)
 }
 
-/// Milliseconds on the session clock the input events carry.
+/// Milliseconds on the monotonic clock the input events carry.
 fn millis() -> u32 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis())
-        .unwrap_or(0)
-        .rem_euclid(u128::from(u32::MAX))
-        .try_into()
-        .unwrap_or(0)
+    static START: OnceLock<Instant> = OnceLock::new();
+    let elapsed = START.get_or_init(Instant::now).elapsed().as_millis();
+    u32::try_from(elapsed % u128::from(u32::MAX)).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -447,8 +444,8 @@ mod tests {
 
     #[test]
     fn non_latin_text_uses_the_unicode_keysym_range() {
-        let (keymap, _) = keymap_for_text("é");
-        assert!(keymap.contains("key <K0> { [ 0xe9 ] };"), "{keymap}");
+        let (keymap, _) = keymap_for_text("日");
+        assert!(keymap.contains("key <K0> { [ 0x10065e5 ] };"), "{keymap}");
     }
 
     #[test]
